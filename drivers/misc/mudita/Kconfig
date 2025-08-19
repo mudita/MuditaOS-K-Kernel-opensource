@@ -1,0 +1,13 @@
+config MUDITA_EINK
+        tristate "mudita driver support"
+        default m
+        help
+                Need enabled to support mudita eink drivers
+
+source "drivers/misc/mudita/eink/Kconfig"
+
+config MUDITA_BATTERY_MONITOR
+        tristate "mudita battery monitor support"
+        default y
+        help
+                Need enabled to support mudita battery monitor
