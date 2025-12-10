@@ -147,4 +147,4 @@ all.config
 # Kdevelop4
 *.kdev4
 .vscode/
-drivers/misc/mudita/eink/.vscode/settings.json
+drivers/misc/mudita/eink/

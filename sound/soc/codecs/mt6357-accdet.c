@@ -68,6 +68,12 @@
 #define EINT_MOISTURE_DETECTED	(2)
 
 
+extern int mic_adc_volt_get(void);
+
+extern void mic_sel_setlow(void);
+extern void mic_sel_sethigh(void);
+extern int mic_sel_get_gpio(void);
+
 struct iio_channel *micsel_auxadc;
 
 struct mt63xx_accdet_data {
@@ -987,6 +993,11 @@ static void send_status_event(u32 cable_type, u32 status)
 	default:
 		pr_info("%s Invalid cableType\n", __func__);
 	}
+
+	if (status == 0) // After PlugOut restore GND to Sleeve
+	{
+		mic_sel_sethigh();
+	}
 }
 
 static void multi_key_detection(u32 cur_AB)
@@ -1335,12 +1346,6 @@ void accdet_set_debounce(int state, unsigned int debounce)
 	}
 }
 
-extern int mic_adc_volt_get(void);
-
-extern void mic_sel_setlow(void);
-extern void mic_sel_sethigh(void);
-extern int mic_sel_get_gpio(void);
-
 static inline void check_cable_type(void)
 {
 	u32 cur_AB = 0;
@@ -1350,6 +1355,7 @@ static inline void check_cable_type(void)
 	cur_AB = accdet_read(ACCDET_MEM_IN_ADDR) >> ACCDET_STATE_MEM_IN_OFFSET;
 	cur_AB = cur_AB & ACCDET_STATE_AB_MASK;
 
+	pr_notice("accdet %s status: %d\n", __func__, accdet->accdet_status);
 	switch (accdet->accdet_status) {
 	case PLUG_OUT:
 		if (cur_AB == ACCDET_STATE_AB_00) {			
@@ -1357,12 +1363,12 @@ static inline void check_cable_type(void)
 			mic_gpio = mic_sel_get_gpio();
 			if(mic_gpio > 0)
 			{	mic_sel_setlow();
-				mdelay(20);
+				msleep(20);
 			}
 			else
 			{
 				mic_sel_sethigh();
-				mdelay(20);
+				msleep(20);
 			}
 			if (accdet->eint_sync_flag) {
 				accdet->cable_type = HEADSET_NO_MIC;
