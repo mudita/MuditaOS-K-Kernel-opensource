@@ -195,15 +195,14 @@ static int mt6370_enable(void)
 
 	/* enable channel 1 and channel 2 */
 	if (mt6370_decouple_mode == FLASHLIGHT_SCENARIO_COUPLE &&
-			mt6370_en_ch1 != MT6370_DISABLE &&
 			mt6370_en_ch2 != MT6370_DISABLE) {
-		pr_info("dual flash mode\n");
+		pr_info("single flash mode\n");
 		if (mode == FLASHLIGHT_MODE_TORCH)
 			ret |= flashlight_set_mode(
-				flashlight_dev_ch1, FLASHLIGHT_MODE_DUAL_TORCH);
+				flashlight_dev_ch2, FLASHLIGHT_MODE_TORCH);
 		else
 			ret |= flashlight_set_mode(
-				flashlight_dev_ch1, FLASHLIGHT_MODE_DUAL_FLASH);
+				flashlight_dev_ch2, FLASHLIGHT_MODE_FLASH);
 	} else {
 		if (mt6370_en_ch1)
 			ret |= flashlight_set_mode(
@@ -496,6 +495,7 @@ static int mt6370_operate(int channel, int enable)
 			if (mt6370_is_torch(mt6370_level_ch1))
 				mt6370_en_ch1 = MT6370_ENABLE_TORCH;
 	} else if (channel == MT6370_CHANNEL_CH2) {
+		mt6370_en_ch1 = MT6370_DISABLE;
 		mt6370_en_ch2 = enable;
 		if (mt6370_en_ch2)
 			if (mt6370_is_torch(mt6370_level_ch2))
@@ -583,6 +583,11 @@ static int mt6370_ioctl(unsigned int cmd, unsigned long arg)
 		return -EINVAL;
 	}
 
+	if (channel == MT6370_CHANNEL_CH2) {
+		pr_debug("Skip for channel 2");
+		return 0;
+	}
+
 	switch (cmd) {
 	case FLASH_IOC_SET_TIME_OUT_TIME_MS:
 		pr_debug("FLASH_IOC_SET_TIME_OUT_TIME_MS(%d): %d\n",
@@ -594,7 +599,7 @@ static int mt6370_ioctl(unsigned int cmd, unsigned long arg)
 	case FLASH_IOC_SET_DUTY:
 		pr_debug("FLASH_IOC_SET_DUTY(%d): %d\n",
 				channel, (int)fl_arg->arg);
-		mt6370_set_level(channel, fl_arg->arg);
+		mt6370_set_level(MT6370_CHANNEL_CH2, fl_arg->arg);
 		break;
 
 	case FLASH_IOC_SET_SCENARIO:
@@ -606,7 +611,7 @@ static int mt6370_ioctl(unsigned int cmd, unsigned long arg)
 	case FLASH_IOC_SET_ONOFF:
 		pr_debug("FLASH_IOC_SET_ONOFF(%d): %d\n",
 				channel, (int)fl_arg->arg);
-		mt6370_operate(channel, fl_arg->arg);
+		mt6370_operate(MT6370_CHANNEL_CH2, fl_arg->arg);
 		break;
 
 	case FLASH_IOC_IS_CHARGER_READY:

@@ -20,6 +20,9 @@ MODULE_AUTHOR("Mudita Ltd.");
 MODULE_LICENSE("GPL");
 MODULE_DESCRIPTION("Meink hardware abstraction layer");
 
+/* SPI Configuration Constants */
+#define EINK_SPI_MAX_SPEED_HZ  18000000  /* 18 MHz */
+
 static int dbglogLevel = 0;
 static const EinkCallbackTable_t* g_callbackTable = 0;
 
@@ -40,6 +43,10 @@ struct EinkHal
 
 void setEinkHalDebugLogLevel(int level)
 {
+    if (level < 0) {
+        pr_warn("%s: Invalid log level %d, must be >= 0\n", __func__, level);
+        return;
+    }
     pr_info("%s@%d, level=%d\n", __func__, __LINE__, level);
     dbglogLevel = level;
 }
@@ -53,6 +60,10 @@ EXPORT_SYMBOL(getEinkHalDebugLogLevel);
 
 int eink_registerCallbackTable(const EinkCallbackTable_t* cbTable)
 {
+    if (cbTable == NULL) {
+        pr_err("%s: NULL callback table provided\n", __func__);
+        return -EINVAL;
+    }
     g_callbackTable = cbTable;
     return 0;
 }
@@ -67,9 +78,17 @@ EXPORT_SYMBOL(eink_getCallback);
 int eink_initHal(struct EinkHal** einkHalHndl, struct EinkInitParams* const params)
 {
     int ret = -1;
-    struct spi_device* const spi = (struct spi_device* )params->deviceHndl;
-	struct device_node* const np = spi->dev.of_node;
+    struct spi_device* spi;
+	struct device_node* np;
     struct EinkHal* hw = 0;
+
+    if (einkHalHndl == NULL || params == NULL || params->deviceHndl == NULL) {
+        pr_err("%s: Invalid parameters\n", __func__);
+        return -EINVAL;
+    }
+
+    spi = (struct spi_device*)params->deviceHndl;
+    np = spi->dev.of_node;
 	
 	pr_warn("%s@%d\n", __func__, __LINE__);
 	pr_warn("Spi handle: %p\n", spi);
@@ -86,7 +105,7 @@ int eink_initHal(struct EinkHal** einkHalHndl, struct EinkInitParams* const para
 	/* setup spi related info */
 	spi->bits_per_word = 8;
 	spi->mode = SPI_MODE_0;
-    spi->max_speed_hz = 18000000;
+    spi->max_speed_hz = EINK_SPI_MAX_SPEED_HZ;
 	ret = spi_setup(spi);
 	if (ret < 0) {
 		dev_err(&spi->dev, "spi setup failed %d", ret);
@@ -149,20 +168,22 @@ EXPORT_SYMBOL(eink_deinitHal);
 
 int eink_powerUpSequence(struct EinkHal* const hw)
 {
-    if (hw == 0) 
-    {
-        return -1;
+    if (hw == NULL) {
+        pr_err("%s: NULL hardware handle\n", __func__);
+        return -EINVAL;
     }
-    msleep(100);
-    gpio_set_value(hw->gpio.rst_pin_num, 0);
-    gpio_set_value(hw->gpio.pin_3v3_num, 0);
-    msleep(100);
-    gpio_set_value(hw->gpio.pin_3v3_num, 1);
-	msleep(100);
-	gpio_set_value(hw->gpio.rst_pin_num, 0);
-	msleep(50);
-	gpio_set_value(hw->gpio.rst_pin_num, 1);
+    
+    if (!gpio_is_valid(hw->gpio.pin_3v3_num) || !gpio_is_valid(hw->gpio.rst_pin_num)) {
+        pr_err("%s: Invalid GPIO pins\n", __func__);
+        return -EINVAL;
+    }
     msleep(10);
+    gpio_set_value(hw->gpio.pin_3v3_num, 1);
+    msleep(50);
+    gpio_set_value(hw->gpio.rst_pin_num, 0);
+    msleep(10);
+    gpio_set_value(hw->gpio.rst_pin_num, 1);
+    msleep(30);
 
     return 0;
 }
@@ -170,9 +191,14 @@ EXPORT_SYMBOL(eink_powerUpSequence);
 
 int eink_powerDownSequence(struct EinkHal* const hw)
 {
-    if (hw == 0) 
-    {
-        return -1;
+    if (hw == NULL) {
+        pr_err("%s: NULL hardware handle\n", __func__);
+        return -EINVAL;
+    }
+    
+    if (!gpio_is_valid(hw->gpio.pin_3v3_num)) {
+        pr_err("%s: Invalid 3V3 GPIO pin\n", __func__);
+        return -EINVAL;
     }
 
     gpio_set_value(hw->gpio.pin_3v3_num, 0);
@@ -183,9 +209,20 @@ EXPORT_SYMBOL(eink_powerDownSequence);
 static ktime_t gTestLastStep = 0;
 int eink_write(struct EinkHal* hw, void* buf, unsigned int size)
 {
-    struct spi_device* spi = hw->spi;
+    struct spi_device* spi;
     int retVal = -1;
     ktime_t nowtime;
+
+    if (hw == NULL || buf == NULL || size == 0) {
+        pr_err("%s: Invalid parameters\n", __func__);
+        return -EINVAL;
+    }
+
+    spi = hw->spi;
+    if (spi == NULL) {
+        pr_err("%s: NULL SPI device\n", __func__);
+        return -EINVAL;
+    }
 
     spi->mode = SPI_MODE_0;
     retVal = spi_setup(spi);
@@ -198,7 +235,7 @@ int eink_write(struct EinkHal* hw, void* buf, unsigned int size)
     if (dbglogLevel != 0)
     {
         nowtime = ktime_get();
-        pr_info("LCD busy time [%d]ms\n", ktime_to_ms(nowtime - gTestLastStep));
+        pr_info("LCD busy time [%lld]ms\n", (long long)ktime_to_ms(nowtime - gTestLastStep));
     }
 
     gTestLastStep = ktime_get();
@@ -206,7 +243,7 @@ int eink_write(struct EinkHal* hw, void* buf, unsigned int size)
     if (dbglogLevel != 0)
     {
         nowtime = ktime_get();
-        pr_info("SPI write time [%d]ms\n", ktime_to_ms(nowtime - gTestLastStep));
+        pr_info("SPI write time [%lld]ms\n", (long long)ktime_to_ms(nowtime - gTestLastStep));
     }
 
     return retVal;
@@ -216,7 +253,18 @@ EXPORT_SYMBOL(eink_write);
 int eink_read(struct EinkHal* hw, void* buf, unsigned int size)
 {    
     int retVal = -1;
-    struct spi_device* spi = hw->spi;
+    struct spi_device* spi;
+
+    if (hw == NULL || buf == NULL || size == 0) {
+        pr_err("%s: Invalid parameters\n", __func__);
+        return -EINVAL;
+    }
+
+    spi = hw->spi;
+    if (spi == NULL) {
+        pr_err("%s: NULL SPI device\n", __func__);
+        return -EINVAL;
+    }
 
     spi->mode = SPI_MODE_1;
     retVal = spi_setup(spi);
@@ -233,6 +281,10 @@ EXPORT_SYMBOL(eink_read);
 
 int eink_isReady(struct EinkHal* const hw)
 {
+    if (hw == NULL || !gpio_is_valid(hw->gpio.busy_pin_num)) {
+        pr_err("%s: Invalid hardware handle or GPIO\n", __func__);
+        return -EINVAL;
+    }
     return gpio_get_value(hw->gpio.busy_pin_num);
 }
 EXPORT_SYMBOL(eink_isReady);
@@ -240,17 +292,44 @@ EXPORT_SYMBOL(eink_isReady);
 void eink_waitForReady(struct EinkHal* const hw)
 {
     int firstWait = 1;
-    while(eink_isReady(hw) == 0)
+    int ready_status;
+    unsigned int timeout_ms = 10000; /* 10 second timeout */
+    unsigned int elapsed_ms = 0;
+
+    if (hw == NULL) {
+        pr_err("%s: NULL hardware handle\n", __func__);
+        return;
+    }
+
+    while((ready_status = eink_isReady(hw)) == 0)
     {
         if (firstWait)
         {
             udelay(500);
             firstWait = 0;
+            elapsed_ms = 1; /* Account for initial delay */
         }
         else
         {
             msleep(3);
+            elapsed_ms += 3;
         }
+        
+        /* Check for timeout to prevent infinite loop */
+        if (elapsed_ms >= timeout_ms)
+        {
+            pr_err("%s: Timeout waiting for display ready (GPIO=%d, elapsed=%ums)\n",
+                   __func__, hw->gpio.busy_pin_num, elapsed_ms);
+            /* Log GPIO state for debugging */
+            pr_err("%s: GPIO busy pin state: %d\n", __func__, 
+                   gpio_get_value(hw->gpio.busy_pin_num));
+            break;
+        }
+    }
+    
+    if (elapsed_ms > 100) {
+        /* Log if wait was unusually long but within timeout */
+        pr_info("%s: Display ready after %ums\n", __func__, elapsed_ms);
     }
 }
 EXPORT_SYMBOL(eink_waitForReady);

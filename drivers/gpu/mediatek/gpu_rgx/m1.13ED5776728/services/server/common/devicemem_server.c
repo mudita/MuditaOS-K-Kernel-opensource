@@ -66,6 +66,8 @@ CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 #define DEVMEMHEAP_REFCOUNT_MAX IMG_INT32_MAX
 #define DEVMEMRESERVATION_REFCOUNT_MIN 1
 #define DEVMEMRESERVATION_REFCOUNT_MAX IMG_INT32_MAX
+#define DEVMEMCTX_REFCOUNT_MIN 1
+#define DEVMEMCTX_REFCOUNT_MAX IMG_INT32_MAX
 
 struct _DEVMEMINT_CTX_
 {
@@ -78,24 +80,29 @@ struct _DEVMEMINT_CTX_
 	   know about us at all. */
 	MMU_CONTEXT *psMMUContext;
 
-	ATOMIC_T hRefCount;
-
 	/* This handle is for devices that require notification when a new
 	   memory context is created and they need to store private data that
 	   is associated with the context. */
 	IMG_HANDLE hPrivData;
 
-	/* Protects access to sProcessNotifyListHead */
-	POSWR_LOCK hListLock;
-
 	/* The following tracks UM applications that need to be notified of a
-	 * page fault */
+	 * page fault.
+	 * Access to this list is protected by lock defined on a device node:
+	 * PVRSRV_DEVICE_NODE::hPageFaultNotifyLock. */
 	DLLIST_NODE sProcessNotifyListHead;
-	/* The following is a node for the list of registered devmem contexts */
+	/* The following is a node for the list of registered devmem contexts.
+	 * Access to this list is protected by lock defined on a device node:
+	 * PVRSRV_DEVICE_NODE::hPageFaultNotifyLock. */
 	DLLIST_NODE sPageFaultNotifyListElem;
 
 	/* Device virtual address of a page fault on this context */
 	IMG_DEV_VIRTADDR sFaultAddress;
+
+	/* Bitfield stating which heaps were created on this context. */
+	IMG_UINT64 uiCreatedHeaps;
+
+	/* Context's reference count */
+	ATOMIC_T hRefCount;
 
 	/* General purpose flags */
 	IMG_UINT32 ui32Flags;
@@ -112,10 +119,17 @@ struct _DEVMEMINT_CTX_EXPORT_
 struct _DEVMEMINT_HEAP_
 {
 	struct _DEVMEMINT_CTX_ *psDevmemCtx;
-	IMG_UINT32 uiLog2PageSize;
 	IMG_DEV_VIRTADDR sBaseAddr;
 	IMG_DEV_VIRTADDR sLastAddr;
+
+	/* Heap's reference count */
 	ATOMIC_T uiRefCount;
+
+	/* Page shift of the heap */
+	IMG_UINT32 uiLog2PageSize;
+
+	/* Copy of the heap index from Device Heap Configuration module */
+	IMG_UINT32 uiHeapIndex;
 };
 
 struct _DEVMEMINT_RESERVATION_
@@ -247,11 +261,21 @@ static void DevmemIntReservationSetMappingIndex(DEVMEMINT_RESERVATION2 *psReserv
 /*************************************************************************/ /*!
 @Function       DevmemIntCtxAcquire
 @Description    Acquire a reference to the provided device memory context.
-@Return         None
+@Return         IMG_TRUE on success, IMG_FALSE on overflow
 */ /**************************************************************************/
-static INLINE void DevmemIntCtxAcquire(DEVMEMINT_CTX *psDevmemCtx)
+static INLINE IMG_BOOL DevmemIntCtxAcquire(DEVMEMINT_CTX *psDevmemCtx)
 {
-	OSAtomicIncrement(&psDevmemCtx->hRefCount);
+	IMG_INT32 iOldValue = OSAtomicAddUnless(&psDevmemCtx->hRefCount, 1,
+	                                        DEVMEMCTX_REFCOUNT_MAX);
+
+	if (iOldValue == DEVMEMCTX_REFCOUNT_MAX)
+	{
+		PVR_DPF((PVR_DBG_ERROR, "%s(): Failed to acquire the device memory "
+		         "context, reference count has overflowed.", __func__));
+		return IMG_FALSE;
+	}
+
+	return IMG_TRUE;
 }
 
 /*************************************************************************/ /*!
@@ -269,6 +293,19 @@ static INLINE void DevmemIntCtxRelease(DEVMEMINT_CTX *psDevmemCtx)
 		PVRSRV_DEVICE_NODE *psDevNode = psDevmemCtx->psDevNode;
 		DLLIST_NODE *psNode, *psNodeNext;
 
+		/* Protect removing the node from the list in case it's being accessed
+		 * by DevmemIntPFNotify(). */
+		OSWRLockAcquireWrite(psDevNode->hPageFaultNotifyLock);
+		/* If this context is in the list registered for a debugger, remove
+		 * from that list */
+		if (dllist_node_is_in_list(&psDevmemCtx->sPageFaultNotifyListElem))
+		{
+			dllist_remove_node(&psDevmemCtx->sPageFaultNotifyListElem);
+		}
+		/* It should be safe to release the lock here (as long as
+		 * DevmemIntPFNotify() protects accessing memory contexts as well). */
+		OSWRLockReleaseWrite(psDevNode->hPageFaultNotifyLock);
+
 		/* If there are any PIDs registered for page fault notification.
 		 * Loop through the registered PIDs and free each one */
 		dllist_foreach_node(&(psDevmemCtx->sProcessNotifyListHead), psNode, psNodeNext)
@@ -279,20 +316,11 @@ static INLINE void DevmemIntCtxRelease(DEVMEMINT_CTX *psDevmemCtx)
 			OSFreeMem(psNotifyNode);
 		}
 
-		/* If this context is in the list registered for a debugger, remove
-		 * from that list */
-		if (dllist_node_is_in_list(&psDevmemCtx->sPageFaultNotifyListElem))
-		{
-			dllist_remove_node(&psDevmemCtx->sPageFaultNotifyListElem);
-		}
-
 		if (psDevNode->pfnUnregisterMemoryContext)
 		{
 			psDevNode->pfnUnregisterMemoryContext(psDevmemCtx->hPrivData);
 		}
 		MMU_ContextDestroy(psDevmemCtx->psMMUContext);
-
-		OSWRLockDestroy(psDevmemCtx->hListLock);
 
 		PVR_DPF((PVR_DBG_MESSAGE, "%s: Freed memory context %p",
 				 __func__, psDevmemCtx));
@@ -307,10 +335,10 @@ static INLINE void DevmemIntCtxRelease(DEVMEMINT_CTX *psDevmemCtx)
 */ /**************************************************************************/
 static INLINE IMG_BOOL DevmemIntHeapAcquire(DEVMEMINT_HEAP *psDevmemHeap)
 {
-	IMG_BOOL bSuccess = OSAtomicAddUnless(&psDevmemHeap->uiRefCount, 1,
-	                                      DEVMEMHEAP_REFCOUNT_MAX);
+	IMG_INT32 iOldValue = OSAtomicAddUnless(&psDevmemHeap->uiRefCount, 1,
+	                                        DEVMEMHEAP_REFCOUNT_MAX);
 
-	if (!bSuccess)
+	if (iOldValue == DEVMEMHEAP_REFCOUNT_MAX)
 	{
 		PVR_DPF((PVR_DBG_ERROR, "%s(): Failed to acquire the device memory "
 		         "heap, reference count has overflowed.", __func__));
@@ -329,10 +357,10 @@ static INLINE IMG_BOOL DevmemIntHeapAcquire(DEVMEMINT_HEAP *psDevmemHeap)
 */ /**************************************************************************/
 static INLINE void DevmemIntHeapRelease(DEVMEMINT_HEAP *psDevmemHeap)
 {
-	IMG_BOOL bSuccess = OSAtomicSubtractUnless(&psDevmemHeap->uiRefCount, 1,
-	                                           DEVMEMHEAP_REFCOUNT_MIN);
+	IMG_INT32 iOldValue = OSAtomicSubtractUnless(&psDevmemHeap->uiRefCount, 1,
+	                                             DEVMEMHEAP_REFCOUNT_MIN);
 
-	if (!bSuccess)
+	if (iOldValue == DEVMEMHEAP_REFCOUNT_MIN)
 	{
 		PVR_DPF((PVR_DBG_ERROR, "%s(): Failed to acquire the device memory "
 		         "heap, reference count has underflowed.", __func__));
@@ -461,6 +489,12 @@ DevmemServerGetImportHandle(DEVMEM_MEMDESC *psMemDesc,
 	{
 		PVR_GOTO_WITH_ERROR(eError, PVRSRV_ERROR_DEVICEMEM_CANT_EXPORT_SUBALLOCATION, e0);
 	}
+
+	/* A new handle mean a new import tracking the PMR,
+	 * Hence the source PMR memory layout should be marked fixed
+	 * to make sure the importer view of the memory is the same as
+	 * the exporter through out its life time */
+	PMR_SetLayoutFixed((PMR *)psMemDesc->psImport->hPMR, IMG_TRUE);
 
 	*phImport = psMemDesc->psImport->hPMR;
 	return PVRSRV_OK;
@@ -591,7 +625,6 @@ DevmemIntCtxCreate(CONNECTION_DATA *psConnection,
 	*pui32CPUCacheLineSize = OSCPUCacheAttributeSize(OS_CPU_CACHE_ATTRIBUTE_LINE_SIZE);
 
 	/* Initialise the PID notify list */
-	OSWRLockCreate(&psDevmemCtx->hListLock);
 	dllist_init(&(psDevmemCtx->sProcessNotifyListHead));
 	psDevmemCtx->sPageFaultNotifyListElem.psNextNode = NULL;
 	psDevmemCtx->sPageFaultNotifyListElem.psPrevNode = NULL;
@@ -601,6 +634,8 @@ DevmemIntCtxCreate(CONNECTION_DATA *psConnection,
 
 	/* Initialise flags */
 	psDevmemCtx->ui32Flags = 0;
+
+	psDevmemCtx->uiCreatedHeaps = 0;
 
 	return PVRSRV_OK;
 
@@ -641,18 +676,14 @@ DevmemIntHeapCreate(DEVMEMINT_CTX *psDevmemCtx,
 	
 	PVR_DPF((PVR_DBG_MESSAGE, "%s", __func__));
 
-	/* allocate a Devmem context */
-	psDevmemHeap = OSAllocMem(sizeof(*psDevmemHeap));
-	PVR_LOG_RETURN_IF_NOMEM(psDevmemHeap, "psDevmemHeap");
+	if (!DevmemIntCtxAcquire(psDevmemCtx))
+	{
+		return PVRSRV_ERROR_REFCOUNT_OVERFLOW;
+	}
 
-	psDevmemHeap->psDevmemCtx = psDevmemCtx;
-
-	DevmemIntCtxAcquire(psDevmemHeap->psDevmemCtx);
-
-	OSAtomicWrite(&psDevmemHeap->uiRefCount, 1);
-
+	
 	/* getting number of heaps and heap configs */
-	eError = HeapCfgHeapConfigCount(NULL, psDevmemHeap->psDevmemCtx->psDevNode, &ui32NumHeapConfigsOut);
+	eError = HeapCfgHeapConfigCount(NULL, psDevmemCtx->psDevNode, &ui32NumHeapConfigsOut);
 	
 	if (eError != PVRSRV_OK)
 	{
@@ -663,7 +694,7 @@ DevmemIntHeapCreate(DEVMEMINT_CTX *psDevmemCtx,
 
 	for(uiHeapConfigIndex = 0; uiHeapConfigIndex < ui32NumHeapConfigsOut; uiHeapConfigIndex++)
 	{		
-		eError = HeapCfgHeapCount(NULL, psDevmemHeap->psDevmemCtx->psDevNode, uiHeapConfigIndex, &ui32NumHeapsOut);
+		eError = HeapCfgHeapCount(NULL, psDevmemCtx->psDevNode, uiHeapConfigIndex, &ui32NumHeapsOut);
 		if (eError != PVRSRV_OK)
 		{
 			PVR_DPF((PVR_DBG_ERROR, "%s: Failed to retrieve the number of heaps for heap config index %d.\n",
@@ -677,7 +708,7 @@ DevmemIntHeapCreate(DEVMEMINT_CTX *psDevmemCtx,
 			{
 				/* Check page size and base addr match the heap blueprint */
 				eError = HeapCfgHeapDetails(NULL,
-											psDevmemHeap->psDevmemCtx->psDevNode,
+											psDevmemCtx->psDevNode,
 											uiHeapConfigIndex,
 											uiHeapIndex,
 											0, NULL,
@@ -719,116 +750,48 @@ DevmemIntHeapCreate(DEVMEMINT_CTX *psDevmemCtx,
 		eError = PVRSRV_ERROR_INVALID_PARAMS;
 		goto ErrorCtxRelease;
 	}
-	
+
+	/* uiHeapConfigIndex and uiHeapIndex are validated in HeapCfgHeapDetails()
+	 * so it should be safe to use here without additional checks. We must assert
+	 * though that the index is less than the number of bits in uiCreatedHeaps
+	 * bitfield (we assume 8 bits in a byte and bitfield width of 64). */
+	PVR_ASSERT(uiHeapIndex < sizeof(psDevmemCtx->uiCreatedHeaps) * 8);
+
+	if (BIT_ISSET(psDevmemCtx->uiCreatedHeaps, uiHeapIndex))
+	{
+		eError = PVRSRV_ERROR_ALREADY_EXISTS;
+		goto ErrorCtxRelease;
+	}
+
+	/* allocate a Devmem context */
+	psDevmemHeap = OSAllocMem(sizeof(*psDevmemHeap));
+	PVR_LOG_GOTO_IF_NOMEM(psDevmemHeap, eError, ErrorCtxRelease);
+
+	psDevmemHeap->psDevmemCtx = psDevmemCtx;
 	psDevmemHeap->uiLog2PageSize = uiLog2DataPageSize;
 	psDevmemHeap->sBaseAddr = sHeapBaseAddr;
 	/* Store the last accessible address as our LastAddr. We can access
 	 * every address between sHeapBaseAddr and sHeapBaseAddr + HeapLength - 1
 	 */
 	psDevmemHeap->sLastAddr.uiAddr = sHeapBaseAddr.uiAddr + uiBlueprintHeapLength - 1;
+	psDevmemHeap->uiHeapIndex = uiHeapIndex;
+
+	OSAtomicWrite(&psDevmemHeap->uiRefCount, 1);
 
 	PVR_DPF((PVR_DBG_VERBOSE, "%s: sBaseAddr = %" IMG_UINT64_FMTSPECX ", "
 	        "sLastAddr = %" IMG_UINT64_FMTSPECX, __func__,
 	        psDevmemHeap->sBaseAddr.uiAddr, psDevmemHeap->sLastAddr.uiAddr));
+
+	BIT_SET(psDevmemCtx->uiCreatedHeaps, uiHeapIndex);
 
 	*ppsDevmemHeapPtr = psDevmemHeap;
 
 	return PVRSRV_OK;
 
 ErrorCtxRelease:
-	DevmemIntCtxRelease(psDevmemHeap->psDevmemCtx);
-	OSFreeMem(psDevmemHeap);
+	DevmemIntCtxRelease(psDevmemCtx);
 
 	return eError;
-}
-
-PVRSRV_ERROR DevmemIntAllocDefBackingPage(PVRSRV_DEVICE_NODE *psDevNode,
-                                            PVRSRV_DEF_PAGE *psDefPage,
-                                            IMG_INT	uiInitValue,
-                                            IMG_CHAR *pcDefPageName,
-                                            IMG_BOOL bInitPage)
-{
-	IMG_UINT32 ui32RefCnt;
-	PVRSRV_ERROR eError = PVRSRV_OK;
-
-	OSLockAcquire(psDefPage->psPgLock);
-
-	/* We know there will not be 4G number of sparse PMR's */
-	ui32RefCnt = OSAtomicIncrement(&psDefPage->atRefCounter);
-
-	if (1 == ui32RefCnt)
-	{
-		IMG_DEV_PHYADDR	sDevPhysAddr = {0};
-
-#if defined(PDUMP)
-		PDUMPCOMMENT("Alloc %s page object", pcDefPageName);
-#endif
-
-		/* Allocate the dummy page required for sparse backing */
-		eError = DevPhysMemAlloc(psDevNode,
-		                         (1 << psDefPage->ui32Log2PgSize),
-		                         0,
-		                         uiInitValue,
-		                         bInitPage,
-#if defined(PDUMP)
-		                         psDevNode->psMMUDevAttrs->pszMMUPxPDumpMemSpaceName,
-		                         pcDefPageName,
-		                         &psDefPage->hPdumpPg,
-#endif
-		                         &psDefPage->sPageHandle,
-		                         &sDevPhysAddr);
-		if (PVRSRV_OK != eError)
-		{
-			OSAtomicDecrement(&psDefPage->atRefCounter);
-		}
-		else
-		{
-			psDefPage->ui64PgPhysAddr = sDevPhysAddr.uiAddr;
-		}
-	}
-
-	OSLockRelease(psDefPage->psPgLock);
-
-	return eError;
-}
-
-void DevmemIntFreeDefBackingPage(PVRSRV_DEVICE_NODE *psDevNode,
-                                   PVRSRV_DEF_PAGE *psDefPage,
-                                   IMG_CHAR *pcDefPageName)
-{
-	IMG_UINT32 ui32RefCnt;
-
-	ui32RefCnt = OSAtomicRead(&psDefPage->atRefCounter);
-
-	/* For the cases where the dummy page allocation fails due to lack of memory
-	 * The refcount can still be 0 even for a sparse allocation */
-	if (0 != ui32RefCnt)
-	{
-		OSLockAcquire(psDefPage->psPgLock);
-
-		/* We know there will not be 4G number of sparse PMR's */
-		ui32RefCnt = OSAtomicDecrement(&psDefPage->atRefCounter);
-
-		if (0 == ui32RefCnt)
-		{
-			PDUMPCOMMENT("Free %s page object", pcDefPageName);
-
-			/* Free the dummy page when refcount reaches zero */
-			DevPhysMemFree(psDevNode,
-#if defined(PDUMP)
-			               psDefPage->hPdumpPg,
-#endif
-			               &psDefPage->sPageHandle);
-
-#if defined(PDUMP)
-			psDefPage->hPdumpPg = NULL;
-#endif
-			psDefPage->ui64PgPhysAddr = MMU_BAD_PHYS_ADDR;
-		}
-
-		OSLockRelease(psDefPage->psPgLock);
-	}
-
 }
 
 PVRSRV_ERROR
@@ -871,7 +834,7 @@ static INLINE IMG_DEV_VIRTADDR
 _DevmemXReservationPageAddress(DEVMEMXINT_RESERVATION *psRsrv, IMG_UINT32 uiVirtPageOffset)
 {
 	IMG_DEV_VIRTADDR sAddr = {
-		.uiAddr = psRsrv->sBase.uiAddr + (uiVirtPageOffset << psRsrv->psDevmemHeap->uiLog2PageSize)
+		.uiAddr = psRsrv->sBase.uiAddr + ((IMG_UINT64)uiVirtPageOffset << psRsrv->psDevmemHeap->uiLog2PageSize)
 	};
 
 	return sAddr;
@@ -911,10 +874,10 @@ static INLINE PVRSRV_ERROR ReserveRangeParamValidation(DEVMEMINT_HEAP *psDevmemH
 		return PVRSRV_ERROR_INVALID_PARAMS;
 	}
 
-	if (uiAllocationSize >= PMR_MAX_SUPPORTED_SIZE)
+	if (uiAllocationSize > PMR_MAX_SUPPORTED_SIZE)
 	{
 		PVR_DPF((PVR_DBG_ERROR,
-			"uiAllocationSize must be less than the max PMR size ("
+			"uiAllocationSize must be less than or equal to the max PMR size ("
 			IMG_DEVMEM_SIZE_FMTSPEC")",
 			PMR_MAX_SUPPORTED_SIZE));
 
@@ -1001,25 +964,62 @@ ErrorReturnError:
 PVRSRV_ERROR
 DevmemXIntUnreserveRange(DEVMEMXINT_RESERVATION *psRsrv)
 {
-	IMG_UINT32 i;
-
-	MMU_Free(psRsrv->psDevmemHeap->psDevmemCtx->psMMUContext,
-	         psRsrv->sBase,
-	         psRsrv->uiLength,
-	         psRsrv->psDevmemHeap->uiLog2PageSize);
+	IMG_UINT32 ui32FirstMappedIdx = IMG_UINT32_MAX; // Initialise with invalid value.
+	IMG_UINT32 ui32ContigPageCount = 0;
+	IMG_UINT32 ui32PageIdx;
+	PVRSRV_ERROR eError = PVRSRV_OK;
 
 	/* No need to lock the mapping here since this is a handle destruction path which can not be
 	 * executed while there are outstanding handle lookups, i.e. other operations are performed
 	 * on the mapping. Bridge and handle framework also make sure this path can also not be executed
 	 * concurrently. */
 
-	for (i = 0; i < _DevmemXReservationPageCount(psRsrv); i++)
+	for (ui32PageIdx = 0; ui32PageIdx < _DevmemXReservationPageCount(psRsrv); ui32PageIdx++)
 	{
-		if (psRsrv->ppsPMR[i] != NULL)
+		if (psRsrv->ppsPMR[ui32PageIdx] != NULL)
 		{
-			PMRUnrefPMR2(psRsrv->ppsPMR[i]);
+			if (ui32ContigPageCount == 0)
+			{
+#if defined(DEBUG)
+				if(ui32FirstMappedIdx == IMG_UINT32_MAX)
+				{
+					PVR_DPF((PVR_DBG_WARNING,
+					         "%s: Reservation was not unmapped! The reservation will "
+					         "be unmapped before proceeding.",
+					         __func__));
+				}
+#endif
+				ui32FirstMappedIdx = ui32PageIdx;
+			}
+
+			ui32ContigPageCount++;
+		}
+		else
+		{
+			if (ui32ContigPageCount != 0)
+			{
+				eError = DevmemXIntUnmapPages(psRsrv,
+				                              ui32FirstMappedIdx,
+				                              ui32ContigPageCount);
+				PVR_RETURN_IF_ERROR(eError);
+			}
+
+			ui32ContigPageCount = 0;
 		}
 	}
+
+	if (ui32ContigPageCount != 0)
+	{
+		eError = DevmemXIntUnmapPages(psRsrv,
+		                              ui32FirstMappedIdx,
+		                              ui32ContigPageCount);
+		PVR_RETURN_IF_ERROR(eError);
+	}
+
+	MMU_Free(psRsrv->psDevmemHeap->psDevmemCtx->psMMUContext,
+	         psRsrv->sBase,
+	         psRsrv->uiLength,
+	         psRsrv->psDevmemHeap->uiLog2PageSize);
 
 	/* Don't bother with refcount on reservation, as a reservation only ever
 	 * holds one mapping, so we directly decrement the refcount on the heap
@@ -1051,6 +1051,13 @@ DevmemValidateFlags(PMR *psPMR, PVRSRV_MEMALLOCFLAGS_T uiMapFlags)
 		PVR_GOTO_WITH_ERROR(eError, PVRSRV_ERROR_INVALID_FLAGS, ErrorReturnError);
 	}
 
+	if ((uiMapFlags & PVRSRV_MEMALLOCFLAG_DEVICE_FLAGS_MASK) != 
+	    (uiPMRFlags & PVRSRV_MEMALLOCFLAG_DEVICE_FLAGS_MASK))
+	{
+		PVR_DPF((PVR_DBG_ERROR, "%s: PMR's device specific flags don't match mapping flags.", __func__));
+		PVR_GOTO_WITH_ERROR(eError, PVRSRV_ERROR_INVALID_FLAGS, ErrorReturnError);
+	}
+
 ErrorReturnError:
 	return eError;
 }
@@ -1069,13 +1076,22 @@ DevmemXIntMapPages(DEVMEMXINT_RESERVATION *psRsrv,
 	IMG_UINT32 uiLog2PageSize = psDevmemHeap->uiLog2PageSize;
 	IMG_UINT32 i;
 
+	/* Test uiPageCount+uiPhysPageOffset will not exceed IMG_UINT32_MAX (and thereby wrap) */
+	PVR_LOG_RETURN_IF_INVALID_PARAM(((IMG_UINT64)uiPageCount + (IMG_UINT64)uiPhysPageOffset) <= (IMG_UINT64)IMG_UINT32_MAX, "uiPageCount+uiPhysPageOffset exceeds IMG_UINT32_MAX");
+	/* Test we do not exceed the PMR's maximum physical extent (in pages) */
 	PVR_LOG_RETURN_IF_INVALID_PARAM((uiPageCount + uiPhysPageOffset) <= uiPMRMaxChunkCount, "uiPageCount+uiPhysPageOffset");
 
+	/* Test uiVirtPageOffset+uiPageCount will not exceed IMG_UINT32_MAX (and thereby wrap) */
+	PVR_LOG_RETURN_IF_INVALID_PARAM(((IMG_UINT64)uiVirtPageOffset + (IMG_UINT64)uiPageCount) <= (IMG_UINT64)IMG_UINT32_MAX, "uiVirtPageOffset+uiPageCount exceeds IMG_UINT32_MAX");
 	/* The range is not valid for the given virtual descriptor */
 	PVR_LOG_RETURN_IF_FALSE((uiVirtPageOffset + uiPageCount) <= _DevmemXReservationPageCount(psRsrv),
 	                        "mapping offset out of range", PVRSRV_ERROR_DEVICEMEM_OUT_OF_RANGE);
 	PVR_LOG_RETURN_IF_FALSE((uiFlags & ~PVRSRV_MEMALLOCFLAGS_DEVMEMX_VIRTUAL_MASK) == 0,
 	                        "invalid flags", PVRSRV_ERROR_INVALID_FLAGS);
+	PVR_LOG_RETURN_IF_FALSE(!PMR_IsSparse(psPMR),
+		                    "PMR is Sparse, devmemx PMRs should be non-sparse", PVRSRV_ERROR_INVALID_FLAGS);
+	PVR_LOG_RETURN_IF_FALSE(!(PMR_Flags(psPMR) & PVRSRV_MEMALLOCFLAG_NO_OSPAGES_ON_ALLOC),
+		                    "PMR allocation is deferred, devmemx PMRs can not be deferred", PVRSRV_ERROR_INVALID_FLAGS);
 
 	if (uiLog2PageSize > PMR_GetLog2Contiguity(psPMR))
 	{
@@ -1130,20 +1146,23 @@ DevmemXIntUnmapPages(DEVMEMXINT_RESERVATION *psRsrv,
 {
 	DEVMEMINT_HEAP *psDevmemHeap = psRsrv->psDevmemHeap;
 	IMG_UINT32 i;
+	PVRSRV_ERROR eError;
 
+	/* Test uiVirtPageOffset+uiPageCount will not exceed IMG_UINT32_MAX (and thereby wrap) */
+	PVR_LOG_RETURN_IF_INVALID_PARAM(((IMG_UINT64)uiVirtPageOffset + (IMG_UINT64)uiPageCount) <= (IMG_UINT64)IMG_UINT32_MAX, "uiVirtPageOffset+uiPageCount exceeds IMG_UINT32_MAX");
 	PVR_LOG_RETURN_IF_FALSE((uiVirtPageOffset + uiPageCount) <= _DevmemXReservationPageCount(psRsrv),
 	                        "mapping offset out of range", PVRSRV_ERROR_DEVICEMEM_OUT_OF_RANGE);
 
 	OSLockAcquire(psRsrv->hLock);
 
 	/* Unmap the pages and mark them invalid in the MMU PTE */
-	MMU_UnmapPages(psDevmemHeap->psDevmemCtx->psMMUContext,
-	               0,
-	               _DevmemXReservationPageAddress(psRsrv, uiVirtPageOffset),
-	               uiPageCount,
-	               NULL,
-	               psDevmemHeap->uiLog2PageSize,
-	               0);
+	eError = MMU_UnmapPages(psDevmemHeap->psDevmemCtx->psMMUContext,
+	                        0,
+	                        _DevmemXReservationPageAddress(psRsrv, uiVirtPageOffset),
+	                        uiPageCount,
+	                        NULL,
+	                        psDevmemHeap->uiLog2PageSize);
+	PVR_LOG_GOTO_IF_ERROR(eError, "MMU_UnmapPages", ErrUnlock);
 
 	for (i = uiVirtPageOffset; i < (uiVirtPageOffset + uiPageCount); i++)
 	{
@@ -1157,6 +1176,11 @@ DevmemXIntUnmapPages(DEVMEMXINT_RESERVATION *psRsrv,
 	OSLockRelease(psRsrv->hLock);
 
 	return PVRSRV_OK;
+
+ErrUnlock:
+	OSLockRelease(psRsrv->hLock);
+
+	return eError;
 }
 
 static INLINE IMG_UINT32
@@ -1195,11 +1219,7 @@ DevmemIntMapPMR2(DEVMEMINT_HEAP *psDevmemHeap,
 	IMG_DEVMEM_SIZE_T uiAllocationSize;
 	IMG_UINT32 uiLog2HeapContiguity = psReservation->psDevmemHeap->uiLog2PageSize;
 	PVRSRV_MEMALLOCFLAGS_T uiMapFlags = psReservation->uiFlags;
-	IMG_BOOL bIsSparse = IMG_FALSE, bNeedBacking = IMG_FALSE;
-	PVRSRV_DEVICE_NODE *psDevNode;
-	PMR_FLAGS_T uiPMRFlags;
-	PVRSRV_DEF_PAGE *psDefPage;
-	IMG_CHAR *pszPageName;
+	IMG_BOOL bIsSparse = IMG_FALSE;
 	IMG_DEV_PHYADDR *psDevPAddr;
 	IMG_BOOL *pbValid;
 	IMG_DEVMEM_SIZE_T uiPMRLogicalSize;
@@ -1207,7 +1227,9 @@ DevmemIntMapPMR2(DEVMEMINT_HEAP *psDevmemHeap,
 
 	PVR_UNREFERENCED_PARAMETER(psDevmemHeap);
 
-	PVR_RETURN_IF_INVALID_PARAM(psReservation->psMappedPMR == NULL);
+	PMR_LogicalSize(psPMR, &uiPMRLogicalSize);
+	PVR_LOG_RETURN_IF_INVALID_PARAM(psReservation->psMappedPMR == NULL, "psReservation");
+	PVR_LOG_RETURN_IF_INVALID_PARAM(uiPMRLogicalSize == psReservation->uiLength, "psPMR logical size");
 
 	if (uiLog2HeapContiguity > PMR_GetLog2Contiguity(psPMR))
 	{
@@ -1219,28 +1241,11 @@ DevmemIntMapPMR2(DEVMEMINT_HEAP *psDevmemHeap,
 		         PMR_GetLog2Contiguity(psPMR) ));
 		PVR_GOTO_WITH_ERROR(eError, PVRSRV_ERROR_INVALID_PARAMS, ErrorReturnError);
 	}
-	psDevNode = psReservation->psDevmemHeap->psDevmemCtx->psDevNode;
-
-	eError = DevmemValidateFlags(psPMR, uiMapFlags);
-	PVR_LOG_GOTO_IF_ERROR(eError, "DevmemValidateFlags", ErrorReturnError);
-
-	eError = PMR_LogicalSize(psPMR, &uiPMRLogicalSize);
-	PVR_LOG_GOTO_IF_ERROR(eError, "DevmemValidateFlags", ErrorReturnError);
-
-	if (uiPMRLogicalSize > psReservation->uiLength || uiPMRLogicalSize == 0)
-	{
-		PVR_DPF((PVR_DBG_ERROR,
-			"%s: A PMRs logical size should not be greater than the reservation's"
-			" length nor equal to 0",
-			__func__));
-		PVR_GOTO_WITH_ERROR(eError, PVRSRV_ERROR_INVALID_PARAMS, ErrorReturnError);
-	}
-
 	OSLockAcquire(psReservation->hLock);
 
 	if (!DevmemIntReservationAcquireUnlocked(psReservation))
 	{
-		PVR_GOTO_WITH_ERROR(eError, PVRSRV_ERROR_REFCOUNT_OVERFLOW, ErrorReturnError);
+		PVR_GOTO_WITH_ERROR(eError, PVRSRV_ERROR_REFCOUNT_OVERFLOW, ErrorReleaseResLock);
 	}
 
 	uiAllocationSize = psReservation->uiLength;
@@ -1251,50 +1256,19 @@ DevmemIntMapPMR2(DEVMEMINT_HEAP *psDevmemHeap,
 	eError = PMRLockSysPhysAddresses(psPMR);
 	PVR_GOTO_IF_ERROR(eError, ErrorUnreference);
 
+	PMRLockPMR(psPMR);
+
+	/* Increase reservation association count so we know if multiple mappings have been created
+	 * on the PMR
+	 */
+	PMRGpuResCountIncr(psPMR);
+
 	sAllocationDevVAddr = psReservation->sBase;
 
 	/*Check if the PMR that needs to be mapped is sparse */
 	bIsSparse = PMR_IsSparse(psPMR);
 	if (bIsSparse)
 	{
-		/*Get the flags*/
-		uiPMRFlags = PMR_Flags(psPMR);
-		bNeedBacking = PVRSRV_IS_SPARSE_DUMMY_BACKING_REQUIRED(uiPMRFlags);
-
-		if (bNeedBacking)
-		{
-			IMG_INT uiInitValue;
-
-			if (PVRSRV_IS_SPARSE_ZERO_BACKING_REQUIRED(uiPMRFlags))
-			{
-				psDefPage = &psDevNode->sDevZeroPage;
-				uiInitValue = PVR_ZERO_PAGE_INIT_VALUE;
-				pszPageName = DEV_ZERO_PAGE;
-			}
-			else
-			{
-				psDefPage = &psDevNode->sDummyPage;
-				uiInitValue = PVR_DUMMY_PAGE_INIT_VALUE;
-				pszPageName = DUMMY_PAGE;
-			}
-
-			/* Error is logged with in the function if any failures.
-			 * As the allocation fails we need to fail the map request and
-			 * return appropriate error
-			 *
-			 * Allocation of dummy/zero page is done after locking the pages for PMR physically
-			 * By implementing this way, the best case path of dummy/zero page being most likely to be
-			 * allocated after physically locking down pages, is considered.
-			 * If the dummy/zero page allocation fails, we do unlock the physical address and the impact
-			 * is a bit more in on demand mode of operation */
-			eError = DevmemIntAllocDefBackingPage(psDevNode,
-			                                      psDefPage,
-			                                      uiInitValue,
-			                                      pszPageName,
-			                                      IMG_TRUE);
-			PVR_GOTO_IF_ERROR(eError, ErrorUnlockPhysAddr);
-		}
-
 		/* N.B. We pass mapping permission flags to MMU_MapPages and let
 		 * it reject the mapping if the permissions on the PMR are not compatible. */
 		eError = MMU_MapPages(psReservation->psDevmemHeap->psDevmemCtx->psMMUContext,
@@ -1305,7 +1279,7 @@ DevmemIntMapPMR2(DEVMEMINT_HEAP *psDevmemHeap,
 		                      ui32NumDevPages,
 		                      NULL,
 		                      uiLog2HeapContiguity);
-		PVR_GOTO_IF_ERROR(eError, ErrorFreeDefBackingPage);
+		PVR_GOTO_IF_ERROR(eError, ErrorUnlockPhysAddr);
 
 		psDevPAddr = OSAllocMem(ui32NumDevPages * sizeof(IMG_DEV_PHYADDR));
 		PVR_LOG_GOTO_IF_NOMEM(psDevPAddr, eError, ErrorUnmapSparseMap);
@@ -1353,32 +1327,26 @@ DevmemIntMapPMR2(DEVMEMINT_HEAP *psDevmemHeap,
 
 	psReservation->psMappedPMR = psPMR;
 
+	PMRUnlockPMR(psPMR);
 	OSLockRelease(psReservation->hLock);
 
 	return PVRSRV_OK;
-
 ErrorFreeValidArray:
 	OSFreeMem(pbValid);
 ErrorFreePAddrMappingArray:
 	OSFreeMem(psDevPAddr);
 ErrorUnmapSparseMap:
-	MMU_UnmapPages(psReservation->psDevmemHeap->psDevmemCtx->psMMUContext,
-			0,
-			sAllocationDevVAddr,
-			ui32NumDevPages,
-			NULL,
-			uiLog2HeapContiguity,
-			0);
-ErrorFreeDefBackingPage:
-	if (bNeedBacking)
-	{
-		/*if the mapping failed, the allocated dummy ref count need
-		 * to be handled accordingly */
-		DevmemIntFreeDefBackingPage(psDevNode,
-		                            psDefPage,
-		                            pszPageName);
-	}
+	(void) MMU_UnmapPages(psReservation->psDevmemHeap->psDevmemCtx->psMMUContext,
+	                      0,
+	                      sAllocationDevVAddr,
+	                      ui32NumDevPages,
+	                      NULL,
+	                      uiLog2HeapContiguity);
+
 ErrorUnlockPhysAddr:
+	PMRGpuResCountDecr(psPMR);
+	PMRUnlockPMR(psPMR);
+
 	{
 		PVRSRV_ERROR eError1 = PVRSRV_OK;
 		eError1 = PMRUnlockSysPhysAddresses(psPMR);
@@ -1389,11 +1357,26 @@ ErrorUnreference:
 	/* if fails there's not much to do (the function will print an error) */
 	DevmemIntReservationReleaseUnlocked(psReservation);
 
+ErrorReleaseResLock:
 	OSLockRelease(psReservation->hLock);
 
 ErrorReturnError:
 	PVR_ASSERT (eError != PVRSRV_OK);
 	return eError;
+}
+
+PVRSRV_ERROR
+DevmemIntGetReservationData(DEVMEMINT_RESERVATION2* psReservation, PMR** ppsPMR, IMG_DEV_VIRTADDR* psDevVAddr)
+{
+	/* Reservation might not have a PMR if a mapping was not yet performed */
+	if (psReservation->psMappedPMR == NULL)
+	{
+		return PVRSRV_ERROR_INVALID_PARAMS;
+	}
+
+	psDevVAddr->uiAddr = psReservation->sBase.uiAddr;
+	*ppsPMR = psReservation->psMappedPMR;
+	return PVRSRV_OK;
 }
 
 PVRSRV_ERROR
@@ -1433,7 +1416,7 @@ DevmemIntUnmapPMR2(DEVMEMINT_RESERVATION2 *psReservation)
 	IMG_DEV_VIRTADDR sAllocationDevVAddr;
 	/* number of pages (device pages) that allocation spans */
 	IMG_UINT32 ui32NumDevPages;
-	IMG_BOOL bIsSparse = IMG_FALSE, bNeedBacking = IMG_FALSE;
+	IMG_BOOL bIsSparse = IMG_FALSE;
 	IMG_UINT32 i;
 
 	PVR_RETURN_IF_INVALID_PARAM(psReservation->psMappedPMR != NULL);
@@ -1442,37 +1425,19 @@ DevmemIntUnmapPMR2(DEVMEMINT_RESERVATION2 *psReservation)
 	sAllocationDevVAddr = psReservation->sBase;
 
 	OSLockAcquire(psReservation->hLock);
+	PMRLockPMR(psReservation->psMappedPMR);
+
 	bIsSparse = PMR_IsSparse(psReservation->psMappedPMR);
 
 	if (bIsSparse)
 	{
-		/*Get the flags*/
-		PMR_FLAGS_T uiPMRFlags = PMR_Flags(psReservation->psMappedPMR);
-		bNeedBacking = PVRSRV_IS_SPARSE_DUMMY_BACKING_REQUIRED(uiPMRFlags);
-
-		if (bNeedBacking)
-		{
-			if (PVRSRV_IS_SPARSE_ZERO_BACKING_REQUIRED(uiPMRFlags))
-			{
-				DevmemIntFreeDefBackingPage(psDevmemHeap->psDevmemCtx->psDevNode,
-											&psDevmemHeap->psDevmemCtx->psDevNode->sDevZeroPage,
-											DEV_ZERO_PAGE);
-			}
-			else
-			{
-				DevmemIntFreeDefBackingPage(psDevmemHeap->psDevmemCtx->psDevNode,
-											&psDevmemHeap->psDevmemCtx->psDevNode->sDummyPage,
-											DUMMY_PAGE);
-			}
-		}
-
-		MMU_UnmapPages (psDevmemHeap->psDevmemCtx->psMMUContext,
-				0,
-				sAllocationDevVAddr,
-				ui32NumDevPages,
-				NULL,
-				psDevmemHeap->uiLog2PageSize,
-				0);
+		eError = MMU_UnmapPages(psDevmemHeap->psDevmemCtx->psMMUContext,
+								0,
+								sAllocationDevVAddr,
+								ui32NumDevPages,
+								NULL,
+		                        psDevmemHeap->uiLog2PageSize);
+		PVR_LOG_RETURN_IF_ERROR(eError, "MMU_UnmapPages");
 		/* We are unmapping the whole PMR */
 		for (i = 0; i < ui32NumDevPages; i++)
 		{
@@ -1487,11 +1452,16 @@ DevmemIntUnmapPMR2(DEVMEMINT_RESERVATION2 *psReservation)
 	}
 	else
 	{
-		MMU_UnmapPMRFast(psDevmemHeap->psDevmemCtx->psMMUContext,
-		                 sAllocationDevVAddr,
-		                 ui32NumDevPages,
-		                 psDevmemHeap->uiLog2PageSize);
+		eError = MMU_UnmapPMRFast(psDevmemHeap->psDevmemCtx->psMMUContext,
+		                          sAllocationDevVAddr,
+		                          ui32NumDevPages,
+		                          psDevmemHeap->uiLog2PageSize);
+		PVR_LOG_GOTO_IF_ERROR(eError, "MMU_UnmapPMRFast", ErrUnlock);
 	}
+
+	PMRGpuResCountDecr(psReservation->psMappedPMR);
+
+	PMRUnlockPMR(psReservation->psMappedPMR);
 
 	eError = PMRUnlockSysPhysAddresses(psReservation->psMappedPMR);
 	PVR_ASSERT(eError == PVRSRV_OK);
@@ -1503,6 +1473,12 @@ DevmemIntUnmapPMR2(DEVMEMINT_RESERVATION2 *psReservation)
 	OSLockRelease(psReservation->hLock);
 
 	return PVRSRV_OK;
+
+ErrUnlock:
+	PMRUnlockPMR(psReservation->psMappedPMR);
+	OSLockRelease(psReservation->hLock);
+
+	return eError;
 }
 
 
@@ -1683,6 +1659,8 @@ DevmemIntHeapDestroy(DEVMEMINT_HEAP *psDevmemHeap)
 
 	PVR_ASSERT(OSAtomicRead(&psDevmemHeap->uiRefCount) == DEVMEMHEAP_REFCOUNT_MIN);
 
+	BIT_UNSET(psDevmemHeap->psDevmemCtx->uiCreatedHeaps, psDevmemHeap->uiHeapIndex);
+
 	DevmemIntCtxRelease(psDevmemHeap->psDevmemCtx);
 
 	PVR_DPF((PVR_DBG_MESSAGE, "%s: Freed heap %p", __func__, psDevmemHeap));
@@ -1716,6 +1694,116 @@ DevmemIntChangeSparse(DEVMEMINT_HEAP *psDevmemHeap,
 	return PVRSRV_ERROR_NOT_IMPLEMENTED;
 }
 
+static PVRSRV_ERROR
+DevmemIntChangeSparseValidateParams(PMR *psPMR,
+                                    IMG_UINT32 ui32AllocPageCount,
+                                    IMG_UINT32 ui32FreePageCount,
+                                    IMG_UINT32 ui32LogicalChunkCount,
+                                    SPARSE_MEM_RESIZE_FLAGS uiSparseFlags)
+{
+	/* Ensure a PMR has been mapped to this reservation. */
+	PVR_LOG_RETURN_IF_INVALID_PARAM(uiSparseFlags & SPARSE_RESIZE_BOTH, "uiSparseFlags");
+
+	if (!PMR_IsSparse(psPMR) || PMR_IsMemLayoutFixed(psPMR) ||
+	    PMR_IsCpuMapped(psPMR))
+	{
+		PVR_DPF((PVR_DBG_ERROR,
+		         "%s: PMR cannot be changed because one or more of the following"
+		         " were true: !PMR_IsSparse() = %s, PMR_IsMemLayoutFixed() = %s,"
+		         " PMR_IsCpuMapped() = %s",
+		         __func__,
+		         !PMR_IsSparse(psPMR) ? "true" : "false",
+		         PMR_IsMemLayoutFixed(psPMR) ? "true" : "false",
+		         PMR_IsCpuMapped(psPMR) ? "true" : "false"));
+		return PVRSRV_ERROR_PMR_NOT_PERMITTED;
+	}
+
+	if (PMR_IsGpuMultiMapped(psPMR))
+	{
+		PVR_DPF((PVR_DBG_ERROR,
+		         "%s: PMR cannot be changed because PMR_IsGpuMultiMapped() = true",
+		         __func__));
+		return PVRSRV_ERROR_PMR_NOT_PERMITTED;
+	}
+
+	if (uiSparseFlags & SPARSE_RESIZE_ALLOC)
+	{
+		PVR_LOG_RETURN_IF_INVALID_PARAM(ui32AllocPageCount != 0, "ui32AllocPageCount");
+		PVR_LOG_RETURN_IF_FALSE(ui32AllocPageCount <= ui32LogicalChunkCount,
+		                        "ui32AllocPageCount is invalid",
+		                        PVRSRV_ERROR_PMR_BAD_MAPPINGTABLE_SIZE);
+	}
+
+	if (uiSparseFlags & SPARSE_RESIZE_FREE)
+	{
+		PVR_LOG_RETURN_IF_INVALID_PARAM(ui32FreePageCount != 0, "ui32FreePageCount");
+		PVR_LOG_RETURN_IF_FALSE(ui32FreePageCount <= ui32LogicalChunkCount,
+		                        "ui32FreePageCount is invalid",
+		                        PVRSRV_ERROR_PMR_BAD_MAPPINGTABLE_SIZE);
+	}
+
+	return PVRSRV_OK;
+}
+
+static PVRSRV_ERROR
+DevmemIntValidateSparsePMRIndices(IMG_UINT32 ui32PMRLogicalChunkCount,
+                                  IMG_UINT32 *paui32LogicalIndices,
+                                  IMG_UINT32 ui32LogicalIndiceCount)
+{
+	IMG_UINT32 i;
+	IMG_UINT8 *paui8TrackedIndices;
+	IMG_UINT32 ui32AllocSize;
+	PVRSRV_ERROR eError = PVRSRV_OK;
+
+	PVR_ASSERT(ui32PMRLogicalChunkCount != 0);
+	PVR_ASSERT(paui32LogicalIndices != NULL);
+	PVR_ASSERT(ui32LogicalIndiceCount != 0 && ui32LogicalIndiceCount <= ui32PMRLogicalChunkCount);
+
+	ui32AllocSize = LOG2_DIV(ui32PMRLogicalChunkCount, 3);
+	if (LOG2_MOD(ui32PMRLogicalChunkCount, 3) != 0)
+	{
+		++ui32AllocSize;
+	}
+
+	paui8TrackedIndices = OSAllocZMem(ui32AllocSize);
+	if (paui8TrackedIndices == NULL)
+	{
+		return PVRSRV_ERROR_OUT_OF_MEMORY;
+	}
+
+	for (i = 0; i < ui32LogicalIndiceCount; i++)
+	{
+		IMG_UINT32 ui32LogicalIndex = paui32LogicalIndices[i];
+
+		if (ui32LogicalIndex >= ui32PMRLogicalChunkCount)
+		{
+			PVR_DPF((PVR_DBG_ERROR,
+			         "%s: Reservation index %u is OOB",
+			         __func__,
+			         ui32LogicalIndex));
+
+			eError = PVRSRV_ERROR_DEVICEMEM_OUT_OF_RANGE;
+			break;
+		}
+
+		if (BIT_ISSET(paui8TrackedIndices[LOG2_DIV(ui32LogicalIndex, 3)], LOG2_MOD(ui32LogicalIndex, 3)))
+		{
+			PVR_DPF((PVR_DBG_ERROR,
+			         "%s: Duplicate index found: %u",
+			         __func__,
+			         ui32LogicalIndex));
+
+			eError = PVRSRV_ERROR_PMR_INVALID_MAP_INDEX_ARRAY;
+			break;
+		}
+
+		BIT_SET(paui8TrackedIndices[LOG2_DIV(ui32LogicalIndex, 3)], LOG2_MOD(ui32LogicalIndex, 3));
+	}
+
+	OSFreeMem(paui8TrackedIndices);
+	return eError;
+}
+
 PVRSRV_ERROR
 DevmemIntChangeSparse2(DEVMEMINT_HEAP *psDevmemHeap,
                        PMR *psPMR,
@@ -1729,125 +1817,71 @@ DevmemIntChangeSparse2(DEVMEMINT_HEAP *psDevmemHeap,
 {
 	PVRSRV_ERROR eError = PVRSRV_OK;
 
-	IMG_UINT32 uiLog2PMRContiguity;
-	IMG_UINT32 uiLog2HeapContiguity;
+	IMG_UINT32 ui32Log2PMRContiguity;
+	IMG_UINT32 ui32Log2HeapContiguity;
 	IMG_UINT32 uiOrderDiff;
-	IMG_UINT32 uiPagesPerOrder;
 	PVRSRV_MEMALLOCFLAGS_T uiFlags;
 
 	IMG_UINT32 *pai32MapIndices;
 	IMG_UINT32 *pai32UnmapIndices;
 	IMG_UINT32 uiMapPageCount;
 	IMG_UINT32 uiUnmapPageCount;
-	IMG_UINT32 uiReservationExtent;
+
+	IMG_UINT64 ui64PMRLogicalSize;
+	IMG_UINT32 ui32LogicalChunkCount;
+
+	OSLockAcquire(psReservation->hLock);
+
+	uiFlags = psReservation->uiFlags;
+
+	PVR_LOG_GOTO_IF_INVALID_PARAM(psReservation->psMappedPMR != NULL, eError, InvalidPMRErr);
 
 	PVR_UNREFERENCED_PARAMETER(psDevmemHeap);
 
-	uiReservationExtent = _DevmemReservationPageCount(psReservation);
 
-	if (uiSparseFlags & SPARSE_RESIZE_ALLOC)
 	{
-		PVR_LOG_RETURN_IF_INVALID_PARAM(ui32AllocPageCount != 0,
-		                                "ui32AllocPageCount");
+		IMG_UINT64 ui64PMRUID;
+		IMG_UINT64 ui64ResPMRUID;
 
-		PVR_LOG_RETURN_IF_FALSE(ui32AllocPageCount <= uiReservationExtent,
-		                        "ui32AllocPageCount is invalid",
-		                        PVRSRV_ERROR_PMR_BAD_MAPPINGTABLE_SIZE);
+		/* Check the PMR that was used during mapping is being used now. */
+		(void)PMRGetUID(psPMR, &ui64PMRUID);
+		(void)PMRGetUID(psReservation->psMappedPMR, &ui64ResPMRUID);
+		if (ui64ResPMRUID != ui64PMRUID)
+		{
+			PVR_DPF((PVR_DBG_ERROR,
+				"%s: Reservation doesn't represent virtual range associated"
+				" with given mapped PMR", __func__));
+			PVR_GOTO_WITH_ERROR(eError, PVRSRV_ERROR_INVALID_PARAMS, InvalidPMRErr);
+		}
 	}
 
-	if (uiSparseFlags & SPARSE_RESIZE_FREE)
-	{
-		PVR_LOG_RETURN_IF_INVALID_PARAM(ui32FreePageCount != 0,
-		                                "ui32FreePageCount");
+	psPMR = psReservation->psMappedPMR;
+	PMRLockPMR(psPMR);
 
-		PVR_LOG_RETURN_IF_FALSE(ui32FreePageCount <= uiReservationExtent,
-		                        "ui32FreePageCount is invalid",
-		                        PVRSRV_ERROR_PMR_BAD_MAPPINGTABLE_SIZE);
-	}
+	ui32Log2PMRContiguity = PMR_GetLog2Contiguity(psPMR);
 
-	uiLog2PMRContiguity = PMR_GetLog2Contiguity(psPMR);
-	uiLog2HeapContiguity = psReservation->psDevmemHeap->uiLog2PageSize;
-	uiOrderDiff = uiLog2PMRContiguity - uiLog2HeapContiguity;
-	uiPagesPerOrder = 1 << uiOrderDiff;
-	uiFlags = psReservation->uiFlags;
+	PMR_LogicalSize(psPMR, &ui64PMRLogicalSize);
+	ui32LogicalChunkCount = ui64PMRLogicalSize >> ui32Log2PMRContiguity;
+
+	ui32Log2HeapContiguity = psReservation->psDevmemHeap->uiLog2PageSize;
+
+	eError = DevmemIntChangeSparseValidateParams(psPMR,
+	                                             ui32AllocPageCount,
+	                                             ui32FreePageCount,
+	                                             ui32LogicalChunkCount,
+	                                             uiSparseFlags);
+	PVR_LOG_GOTO_IF_ERROR(eError, "DevmemIntChangeSparseValidateParams", e0);
+
+	eError = DevmemValidateFlags(psPMR, uiFlags);
+	PVR_LOG_GOTO_IF_ERROR(eError, "DevmemValidateFlags", e0);
+
+	/* This is check is made in DevmemIntMapPMR - no need to do it again in release. */
+	PVR_ASSERT(ui32Log2HeapContiguity <= ui32Log2PMRContiguity);
 
 	pai32MapIndices = pai32AllocIndices;
 	pai32UnmapIndices = pai32FreeIndices;
 	uiMapPageCount = ui32AllocPageCount;
 	uiUnmapPageCount = ui32FreePageCount;
-
-	if (!PMR_IsSparse(psPMR))
-	{
-		PVR_DPF((PVR_DBG_ERROR,
-				"%s: Given PMR is not Sparse",
-				__func__));
-		return PVRSRV_ERROR_INVALID_PARAMS;
-	}
-
-	if (uiLog2HeapContiguity > uiLog2PMRContiguity)
-	{
-		PVR_DPF((PVR_DBG_ERROR,
-				"%s: Invalid PMR Contiguity for given DevmemHeap.",
-				__func__));
-		return PVRSRV_ERROR_PMR_INCOMPATIBLE_CONTIGUITY;
-	}
-
-	if (PMR_IsCpuMapped(psPMR))
-	{
-		PVR_DPF((PVR_DBG_ERROR,
-				"%s: This PMR layout cannot be changed -  PMR_IsCpuMapped()=%c",
-				__func__,
-				PMR_IsCpuMapped(psPMR) ? 'Y' : 'n'));
-		return PVRSRV_ERROR_PMR_NOT_PERMITTED;
-	}
-
-	eError = DevmemValidateFlags(psPMR, uiFlags);
-	PVR_LOG_GOTO_IF_ERROR(eError, "DevmemValidateFlags", e0);
-
-	/* Special case:
-	 * Adjust indices if we map into a heap that uses smaller page sizes
-	 * than the physical allocation itself.
-	 * The incoming parameters are all based on the page size of the PMR
-	 * but the mapping functions expects parameters to be in terms of heap page sizes. */
-	if (uiOrderDiff != 0)
-	{
-		IMG_UINT32 uiPgIdx, uiPgOffset;
-
-		uiMapPageCount = (uiMapPageCount << uiOrderDiff);
-		uiUnmapPageCount = (uiUnmapPageCount << uiOrderDiff);
-
-		pai32MapIndices = OSAllocMem(uiMapPageCount * sizeof(*pai32MapIndices));
-		PVR_GOTO_IF_NOMEM(pai32MapIndices, eError, e0);
-
-		pai32UnmapIndices = OSAllocMem(uiUnmapPageCount * sizeof(*pai32UnmapIndices));
-		if (!pai32UnmapIndices)
-		{
-			OSFreeMem(pai32MapIndices);
-			PVR_GOTO_WITH_ERROR(eError, PVRSRV_ERROR_OUT_OF_MEMORY, e0);
-		}
-
-		/* Every chunk index needs to be translated from physical indices
-		 * into heap based indices. */
-		for (uiPgIdx = 0; uiPgIdx < ui32AllocPageCount; uiPgIdx++)
-		{
-			for (uiPgOffset = 0; uiPgOffset < uiPagesPerOrder; uiPgOffset++)
-			{
-				pai32MapIndices[uiPgIdx*uiPagesPerOrder + uiPgOffset] =
-						pai32AllocIndices[uiPgIdx]*uiPagesPerOrder + uiPgOffset;
-			}
-		}
-
-		for (uiPgIdx = 0; uiPgIdx < ui32FreePageCount; uiPgIdx++)
-		{
-			for (uiPgOffset = 0; uiPgOffset < uiPagesPerOrder; uiPgOffset++)
-			{
-				pai32UnmapIndices[uiPgIdx*uiPagesPerOrder + uiPgOffset] =
-						pai32FreeIndices[uiPgIdx]*uiPagesPerOrder + uiPgOffset;
-			}
-		}
-	}
-
-	OSLockAcquire(psReservation->hLock);
 
 	/*
 	 * The order of steps in which this request is done is given below. The order of
@@ -1868,140 +1902,129 @@ DevmemIntChangeSparse2(DEVMEMINT_HEAP *psDevmemHeap,
 	 */
 	if (uiSparseFlags & SPARSE_RESIZE_BOTH)
 	{
-		IMG_UINT64 ui64PMRUID;
-		IMG_UINT64 ui64ResPMRUID;
-
-		if (psReservation->psMappedPMR == NULL)
-		{
-			PVR_DPF((PVR_DBG_ERROR,
-				"%s: Reservation has not been mapped with PMR",
-				__func__));
-			PVR_GOTO_WITH_ERROR(eError,
-			                    PVRSRV_ERROR_INVALID_PARAMS,
-			                    e1);
-		}
-
-		/* Check the same PMR that was previously being used for the 
-		 * reservation is being used now. */
-		PMRGetUID(psPMR, &ui64PMRUID);
-		PMRGetUID(psReservation->psMappedPMR, &ui64ResPMRUID);
-		if (ui64ResPMRUID != ui64PMRUID)
-		{
-			PVR_DPF((PVR_DBG_ERROR,
-				"%s: Reservation doesn't represent virtual range associated"
-				" with given mapped PMR", __func__));
-			PVR_GOTO_WITH_ERROR(eError,
-			                    PVRSRV_ERROR_INVALID_PARAMS,
-			                    e1);
-		}
-
 		/* Pre check free indices against reservation given */
 		if (uiSparseFlags & SPARSE_RESIZE_FREE)
 		{
-			IMG_UINT32 i;
-
-			for (i = 0; i < ui32FreePageCount; i++)
-			{
-				IMG_UINT32 uiCurrentIndex = pai32FreeIndices[i];
-				IMG_BOOL bIsMapped;
-
-				if (uiCurrentIndex >= uiReservationExtent)
-				{
-					PVR_DPF((PVR_DBG_ERROR,
-						"%s: Reservation index %u is OOB",
-						__func__,
-						uiCurrentIndex));
-					PVR_GOTO_WITH_ERROR(eError,
-					                    PVRSRV_ERROR_DEVICEMEM_OUT_OF_RANGE,
-					                    e1);
-				}
-
-				bIsMapped = DevmemIntReservationIsIndexMapped(psReservation,
-				                                              uiCurrentIndex);
-				if (!bIsMapped)
-				{
-					PVR_DPF((PVR_DBG_ERROR,
-						"%s: Reservation index %u is not mapped into the reservation",
-						__func__,
-						uiCurrentIndex));
-					PVR_GOTO_WITH_ERROR(eError,
-					                    PVRSRV_ERROR_DEVICEMEM_OUT_OF_RANGE,
-					                    e1);
-				}
-			}
+			eError = DevmemIntValidateSparsePMRIndices(ui32LogicalChunkCount,
+			                                           pai32FreeIndices,
+			                                           ui32FreePageCount);
+			PVR_LOG_GOTO_IF_ERROR(eError, "DevmemIntValidateSparsePMRIndices", e0);
 		}
 
 		/* Pre check alloc indices against reservation given */
 		if (uiSparseFlags & SPARSE_RESIZE_ALLOC)
 		{
-			IMG_UINT32 i;
+			eError = DevmemIntValidateSparsePMRIndices(ui32LogicalChunkCount,
+			                                           pai32AllocIndices,
+			                                           ui32AllocPageCount);
+			PVR_LOG_GOTO_IF_ERROR(eError, "DevmemIntValidateSparsePMRIndices", e0);
+		}
 
-			for (i = 0; i < ui32AllocPageCount; i++)
+		uiOrderDiff = ui32Log2PMRContiguity - ui32Log2HeapContiguity;
+
+		/* Special case:
+		 * Adjust indices if we map into a heap that uses smaller page sizes
+		 * than the physical allocation itself.
+		 * The incoming parameters are all based on the page size of the PMR
+		 * but the mapping functions expects parameters to be in terms of heap page sizes. */
+		if (uiOrderDiff != 0)
+		{
+			IMG_UINT32 uiPgIdx, uiPgOffset;
+			IMG_UINT32 uiPagesPerOrder = 1 << uiOrderDiff;
+
+			uiMapPageCount = (uiMapPageCount << uiOrderDiff);
+			uiUnmapPageCount = (uiUnmapPageCount << uiOrderDiff);
+
+			pai32MapIndices = OSAllocMem(uiMapPageCount * sizeof(*pai32MapIndices));
+			PVR_GOTO_IF_NOMEM(pai32MapIndices, eError, e0);
+
+			pai32UnmapIndices = OSAllocMem(uiUnmapPageCount * sizeof(*pai32UnmapIndices));
+			if (!pai32UnmapIndices)
 			{
-				IMG_UINT32 uiCurrentIndex = pai32AllocIndices[i];
-				IMG_BOOL bIsMapped;
+				OSFreeMem(pai32MapIndices);
+				PVR_GOTO_WITH_ERROR(eError, PVRSRV_ERROR_OUT_OF_MEMORY, e0);
+			}
 
-				if (uiCurrentIndex >= uiReservationExtent)
+			/* Every chunk index needs to be translated from physical indices
+			* into heap based indices. */
+			for (uiPgIdx = 0; uiPgIdx < ui32AllocPageCount; uiPgIdx++)
+			{
+				for (uiPgOffset = 0; uiPgOffset < uiPagesPerOrder; uiPgOffset++)
 				{
-					PVR_DPF((PVR_DBG_ERROR,
-						"%s: Reservation index %u is OOB",
-						__func__,
-						uiCurrentIndex));
-					PVR_GOTO_WITH_ERROR(eError, PVRSRV_ERROR_DEVICEMEM_OUT_OF_RANGE, e1);
+					pai32MapIndices[uiPgIdx*uiPagesPerOrder + uiPgOffset] =
+							pai32AllocIndices[uiPgIdx]*uiPagesPerOrder + uiPgOffset;
 				}
+			}
 
-				bIsMapped = DevmemIntReservationIsIndexMapped(psReservation,
-				                                              uiCurrentIndex);
-				if (bIsMapped)
+			for (uiPgIdx = 0; uiPgIdx < ui32FreePageCount; uiPgIdx++)
+			{
+				for (uiPgOffset = 0; uiPgOffset < uiPagesPerOrder; uiPgOffset++)
+				{
+					pai32UnmapIndices[uiPgIdx*uiPagesPerOrder + uiPgOffset] =
+							pai32FreeIndices[uiPgIdx]*uiPagesPerOrder + uiPgOffset;
+				}
+			}
+		}
+
+		/* Validate the virtual indices to be freed. */
+		if (uiSparseFlags & SPARSE_RESIZE_FREE)
+		{
+			IMG_UINT32 i;
+			for (i = 0; i < uiUnmapPageCount; i++)
+			{
+				IMG_BOOL bIsMapped = DevmemIntReservationIsIndexMapped(psReservation,
+				                                                       pai32UnmapIndices[i]);
+				if (!bIsMapped)
 				{
 					PVR_DPF((PVR_DBG_ERROR,
-						"%s: Reservation index %u is already mapped into the reservation",
+						"%s: Reservation index %u is not mapped into the reservation",
 						__func__,
-						uiCurrentIndex));
+						pai32UnmapIndices[i]));
 					PVR_GOTO_WITH_ERROR(eError,
-					                    PVRSRV_ERROR_PMR_BAD_MAPPINGTABLE_SIZE,
+					                    PVRSRV_ERROR_DEVICEMEM_NO_MAPPING,
 					                    e1);
 				}
 			}
 		}
 
-		/* Do the PMR specific changes first */
-		eError = PMR_ChangeSparseMem(psPMR,
-		                             ui32AllocPageCount,
-		                             pai32AllocIndices,
-		                             ui32FreePageCount,
-		                             pai32FreeIndices,
-		                             uiSparseFlags);
-		if (PVRSRV_OK != eError)
+		/* Validate the virtual indices to be allocated. */
+		if (uiSparseFlags & SPARSE_RESIZE_ALLOC)
 		{
-			PVR_DPF((PVR_DBG_MESSAGE,
-					"%s: Failed to do PMR specific changes.",
-					__func__));
-			goto e1;
+			IMG_UINT32 i;
+			for (i = 0; i < uiMapPageCount; i++)
+			{
+				IMG_BOOL bIsMapped = DevmemIntReservationIsIndexMapped(psReservation,
+				                                                       pai32MapIndices[i]);
+				if (bIsMapped)
+				{
+					PVR_DPF((PVR_DBG_ERROR,
+						"%s: Reservation index %u is mapped into the reservation",
+						__func__,
+						pai32MapIndices[i]));
+					PVR_GOTO_WITH_ERROR(eError,
+					                    PVRSRV_ERROR_DEVICEMEM_ALREADY_MAPPED,
+					                    e1);
+				}
+			}
 		}
 
-		/* Invalidate the page table entries for the free pages.
-		 * Optimisation later would be not to touch the ones that gets re-mapped */
+		/* Invalidate the page table entries before freeing the physical pages. */
 		if (uiSparseFlags & SPARSE_RESIZE_FREE)
 		{
-			PMR_FLAGS_T uiPMRFlags;
 			IMG_UINT32 i;
 
-			/*Get the flags*/
-			uiPMRFlags = PMR_Flags(psPMR);
-
 			/* Unmap the pages and mark them invalid in the MMU PTE */
-			MMU_UnmapPages (psReservation->psDevmemHeap->psDevmemCtx->psMMUContext,
-			                uiFlags,
-			                psReservation->sBase,
-			                uiUnmapPageCount,
-			                pai32UnmapIndices,
-			                uiLog2HeapContiguity,
-			                uiPMRFlags);
+			eError = MMU_UnmapPages(psReservation->psDevmemHeap->psDevmemCtx->psMMUContext,
+			                        uiFlags,
+			                        psReservation->sBase,
+			                        uiUnmapPageCount,
+			                        pai32UnmapIndices,
+			                        ui32Log2HeapContiguity);
+			PVR_LOG_GOTO_IF_ERROR(eError, "MMU_UnmapPages", e1);
 
-			for (i = 0; i < ui32FreePageCount; i++)
+			for (i = 0; i < uiUnmapPageCount; i++)
 			{
-				IMG_UINT32 uiIndex = pai32FreeIndices[i];
+				IMG_UINT32 uiIndex = pai32UnmapIndices[i];
 
 				if (DevmemIntReservationIsIndexMapped(psReservation, uiIndex))
 				{
@@ -2011,6 +2034,21 @@ DevmemIntChangeSparse2(DEVMEMINT_HEAP *psDevmemHeap,
 					                                    IMG_FALSE);
 				}
 			}
+		}
+
+		/* Do the PMR specific changes */
+		eError = PMR_ChangeSparseMemUnlocked(psPMR,
+		                                     ui32AllocPageCount,
+		                                     pai32AllocIndices,
+		                                     ui32FreePageCount,
+		                                     pai32FreeIndices,
+		                                     uiSparseFlags);
+		if (PVRSRV_OK != eError)
+		{
+			PVR_DPF((PVR_DBG_MESSAGE,
+			         "%s: Failed to do PMR specific changes.",
+			         __func__));
+			goto e1;
 		}
 
 		/* Wire the pages tables that got allocated */
@@ -2025,7 +2063,7 @@ DevmemIntChangeSparse2(DEVMEMINT_HEAP *psDevmemHeap,
 			                       0,
 			                       uiMapPageCount,
 			                       pai32MapIndices,
-			                       uiLog2HeapContiguity);
+			                      ui32Log2HeapContiguity);
 			if (PVRSRV_OK != eError)
 			{
 				PVR_DPF((PVR_DBG_MESSAGE,
@@ -2034,19 +2072,17 @@ DevmemIntChangeSparse2(DEVMEMINT_HEAP *psDevmemHeap,
 				goto e1;
 			}
 
-			for (i = 0; i < ui32AllocPageCount; i++)
+			for (i = 0; i < uiMapPageCount; i++)
 			{
-				IMG_UINT32 uiIndex = pai32AllocIndices[i];
+				IMG_UINT32 uiIndex = pai32MapIndices[i];
 
-				PMRRefPMR2(psReservation->psMappedPMR);
-
-				if (DevmemIntReservationIsIndexMapped(psReservation, uiIndex))
+				if (!DevmemIntReservationIsIndexMapped(psReservation, uiIndex))
 				{
-					PMRUnrefPMR2(psReservation->psMappedPMR);
+					PMRRefPMR2(psReservation->psMappedPMR);
+					DevmemIntReservationSetMappingIndex(psReservation,
+					                                    uiIndex,
+					                                    IMG_TRUE);
 				}
-				DevmemIntReservationSetMappingIndex(psReservation,
-				                                    uiIndex,
-				                                    IMG_TRUE);
 			}
 		}
 	}
@@ -2075,8 +2111,6 @@ DevmemIntChangeSparse2(DEVMEMINT_HEAP *psDevmemHeap,
 #endif
 
 e1:
-	OSLockRelease(psReservation->hLock);
-
 	if (pai32MapIndices != pai32AllocIndices)
 	{
 		OSFreeMem(pai32MapIndices);
@@ -2086,6 +2120,9 @@ e1:
 		OSFreeMem(pai32UnmapIndices);
 	}
 e0:
+	PMRUnlockPMR(psPMR);
+InvalidPMRErr:
+	OSLockRelease(psReservation->hLock);
 	return eError;
 }
 
@@ -2241,12 +2278,21 @@ DevmemIntExportCtx(DEVMEMINT_CTX *psContext,
                    DEVMEMINT_CTX_EXPORT **ppsContextExport)
 {
 	DEVMEMINT_CTX_EXPORT *psCtxExport;
+	PVRSRV_ERROR eError;
 
 	psCtxExport = OSAllocMem(sizeof(DEVMEMINT_CTX_EXPORT));
 	PVR_LOG_RETURN_IF_NOMEM(psCtxExport, "psCtxExport");
 
-	DevmemIntCtxAcquire(psContext);
+	if (!DevmemIntCtxAcquire(psContext))
+	{
+		PVR_GOTO_WITH_ERROR(eError, PVRSRV_ERROR_REFCOUNT_OVERFLOW, ErrorFreeCtxExport);
+	}
 	PMRRefPMR(psPMR);
+	/* Now that the source PMR is exported, the layout
+	 * can't change as there could be outstanding importers
+	 * This is to make sure both exporter and importers view of
+	 * the memory is same */
+	PMR_SetLayoutFixed(psPMR, IMG_TRUE);
 	psCtxExport->psDevmemCtx = psContext;
 	psCtxExport->psPMR = psPMR;
 	OSWRLockAcquireWrite(g_hExportCtxListLock);
@@ -2256,16 +2302,23 @@ DevmemIntExportCtx(DEVMEMINT_CTX *psContext,
 	*ppsContextExport = psCtxExport;
 
 	return PVRSRV_OK;
+
+ErrorFreeCtxExport:
+	OSFreeMem(psCtxExport);
+
+	return eError;
 }
 
 PVRSRV_ERROR
 DevmemIntUnexportCtx(DEVMEMINT_CTX_EXPORT *psContextExport)
 {
-	PMRUnrefPMR(psContextExport->psPMR);
-	DevmemIntCtxRelease(psContextExport->psDevmemCtx);
 	OSWRLockAcquireWrite(g_hExportCtxListLock);
 	dllist_remove_node(&psContextExport->sNode);
 	OSWRLockReleaseWrite(g_hExportCtxListLock);
+
+	PMRUnrefPMR(psContextExport->psPMR);
+	DevmemIntCtxRelease(psContextExport->psDevmemCtx);
+
 	OSFreeMem(psContextExport);
 
 	/* Unable to find exported context, return error */
@@ -2287,11 +2340,19 @@ DevmemIntAcquireRemoteCtx(PMR *psPMR,
 		psCtxExport = IMG_CONTAINER_OF(psListNode, DEVMEMINT_CTX_EXPORT, sNode);
 		if (psCtxExport->psPMR == psPMR)
 		{
-			DevmemIntCtxAcquire(psCtxExport->psDevmemCtx);
+			if (!DevmemIntCtxAcquire(psCtxExport->psDevmemCtx))
+			{
+				OSWRLockReleaseRead(g_hExportCtxListLock);
+
+				return PVRSRV_ERROR_REFCOUNT_OVERFLOW;
+			}
 			*ppsContext = psCtxExport->psDevmemCtx;
 			*phPrivData = psCtxExport->psDevmemCtx->hPrivData;
 
 			OSWRLockReleaseRead(g_hExportCtxListLock);
+			/* If a PMR is exported, its immutable and the same is
+			 * checked here */
+			PVR_ASSERT(IMG_TRUE == PMR_IsMemLayoutFixed(psPMR));
 
 			return PVRSRV_OK;
 		}
@@ -2327,13 +2388,19 @@ PVRSRV_ERROR DevmemIntRegisterPFNotifyKM(DEVMEMINT_CTX *psDevmemCtx,
 
 	PVR_LOG_RETURN_IF_INVALID_PARAM(psDevmemCtx, "psDevmemCtx");
 
-	/* Acquire write lock for the duration, to avoid resource free
-	 * while trying to read (no need to then also acquire the read lock
-	 * as we have exclusive access while holding the write lock)
+	/* We can be certain that the memory context is valid and not freed during
+	 * the call time of this function as it's assured by the handle framework
+	 * (while the handle is looked up it cannot be freed). Therefore we can
+	 * safely retrieve the pointer to the device node and acquire the
+	 * hPageFaultNotifyLock lock.
 	 */
-	OSWRLockAcquireWrite(psDevmemCtx->hListLock);
-
 	psDevNode = psDevmemCtx->psDevNode;
+
+	/* Acquire write lock to avoid resource free while
+	 * sMemoryContextPageFaultNotifyListHead and sProcessNotifyListHead
+	 * are being accessed.
+	 */
+	OSWRLockAcquireWrite(psDevNode->hPageFaultNotifyLock);
 
 	if (bRegister)
 	{
@@ -2341,10 +2408,8 @@ PVRSRV_ERROR DevmemIntRegisterPFNotifyKM(DEVMEMINT_CTX *psDevmemCtx,
 		 * needs to be registered for notification */
 		if (dllist_is_empty(&psDevmemCtx->sProcessNotifyListHead))
 		{
-			OSWRLockAcquireWrite(psDevNode->hMemoryContextPageFaultNotifyListLock);
 			dllist_add_to_tail(&psDevNode->sMemoryContextPageFaultNotifyListHead,
 			                   &psDevmemCtx->sPageFaultNotifyListElem);
-			OSWRLockReleaseWrite(psDevNode->hMemoryContextPageFaultNotifyListLock);
 		}
 	}
 
@@ -2404,9 +2469,7 @@ PVRSRV_ERROR DevmemIntRegisterPFNotifyKM(DEVMEMINT_CTX *psDevmemCtx,
 		 * unregister the device memory context from the notify list. */
 		if (dllist_is_empty(&psDevmemCtx->sProcessNotifyListHead))
 		{
-			OSWRLockAcquireWrite(psDevNode->hMemoryContextPageFaultNotifyListLock);
 			dllist_remove_node(&psDevmemCtx->sPageFaultNotifyListElem);
-			OSWRLockReleaseWrite(psDevNode->hMemoryContextPageFaultNotifyListLock);
 		}
 	}
 	eError = PVRSRV_OK;
@@ -2414,8 +2477,7 @@ PVRSRV_ERROR DevmemIntRegisterPFNotifyKM(DEVMEMINT_CTX *psDevmemCtx,
 err_already_registered:
 err_out_of_mem:
 err_not_registered:
-
-	OSWRLockReleaseWrite(psDevmemCtx->hListLock);
+	OSWRLockReleaseWrite(psDevNode->hPageFaultNotifyLock);
 	return eError;
 }
 
@@ -2439,10 +2501,14 @@ PVRSRV_ERROR DevmemIntPFNotify(PVRSRV_DEVICE_NODE *psDevNode,
 	DEVMEMINT_CTX       *psDevmemCtx = NULL;
 	IMG_BOOL            bFailed = IMG_FALSE;
 
-	OSWRLockAcquireRead(psDevNode->hMemoryContextPageFaultNotifyListLock);
+	/* Protect access both to sMemoryContextPageFaultNotifyListHead and
+	 * to sProcessNotifyListHead. Those lists must be accessed atomically
+	 * in relation to each other, otherwise we risk accessing context that
+	 * might have already been destroyed. */
+	OSWRLockAcquireRead(psDevNode->hPageFaultNotifyLock);
 	if (dllist_is_empty(&(psDevNode->sMemoryContextPageFaultNotifyListHead)))
 	{
-		OSWRLockReleaseRead(psDevNode->hMemoryContextPageFaultNotifyListLock);
+		OSWRLockReleaseRead(psDevNode->hPageFaultNotifyLock);
 		return PVRSRV_OK;
 	}
 
@@ -2459,7 +2525,7 @@ PVRSRV_ERROR DevmemIntPFNotify(PVRSRV_DEVICE_NODE *psDevNode,
 			         "%s: Failed to Acquire Base Address (%s)",
 			         __func__,
 			         PVRSRVGetErrorString(eError)));
-			OSWRLockReleaseRead(psDevNode->hMemoryContextPageFaultNotifyListLock);
+			OSWRLockReleaseRead(psDevNode->hPageFaultNotifyLock);
 			return eError;
 		}
 
@@ -2469,14 +2535,13 @@ PVRSRV_ERROR DevmemIntPFNotify(PVRSRV_DEVICE_NODE *psDevNode,
 			break;
 		}
 	}
-	OSWRLockReleaseRead(psDevNode->hMemoryContextPageFaultNotifyListLock);
 
 	if (psDevmemCtx == NULL)
 	{
 		/* Not found, just return */
+		OSWRLockReleaseRead(psDevNode->hPageFaultNotifyLock);
 		return PVRSRV_OK;
 	}
-	OSWRLockAcquireRead(psDevmemCtx->hListLock);
 
 	/*
 	 * Store the first occurrence of a page fault address,
@@ -2506,7 +2571,7 @@ PVRSRV_ERROR DevmemIntPFNotify(PVRSRV_DEVICE_NODE *psDevNode,
 			bFailed = IMG_TRUE;
 		}
 	}
-	OSWRLockReleaseRead(psDevmemCtx->hListLock);
+	OSWRLockReleaseRead(psDevNode->hPageFaultNotifyLock);
 
 	if (bFailed)
 	{

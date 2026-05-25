@@ -92,7 +92,8 @@ static ssize_t logLevel_store(struct device *dev,
 				    const char *buf, size_t count)
 {
     int val;
-    sscanf(buf, "%u", &val);
+    if (sscanf(buf, "%d", &val) != 1)
+        return -EINVAL;
     setEinkHalDebugLogLevel(val);
     return count;
 }
@@ -112,7 +113,8 @@ static ssize_t manualMode_store(struct device *dev,
 				    const char *buf, size_t count)
 {
     int manualMode = 0;
-    sscanf(buf, "%d", &manualMode);
+    if (sscanf(buf, "%d", &manualMode) != 1)
+        return -EINVAL;
     EinkEnableManualMode(g_einkData.einkDrv, manualMode);
     return count;
 }
@@ -144,7 +146,7 @@ static ssize_t waveform_type_store(struct device *dev,
     {
         typeName[sizeof(typeName) - 1] = '\0';
     }
-
+        
     type = EinkDecodeWaveformModeName(typeName);
     if (type != kEinkWaveformInvalid)
     {
@@ -265,10 +267,12 @@ static ssize_t pixelbits_store(struct device *dev,
         case '4':
             bpp = 4;
             break;
+        default:
+            dev_err(dev, "Invalid bits per pixel: must be 1, 2, or 4\n");
+            return -EINVAL;
     }
 
-    if (bpp != 0)
-    {
+    if (EINK_CB && EINK_CB->setBpp) {
         EinkSetBpp(g_einkData.einkDrv, bpp);
     }
     return count;
@@ -288,12 +292,13 @@ static ssize_t dither_type_store(struct device *dev,
 				    struct device_attribute *attr,
 				    const char *buf, size_t count)
 {
-    enum EInkDitheringType type = 0;
+    unsigned int type = 0;
 
-    sscanf(buf, "%u", &type);
+    if (sscanf(buf, "%u", &type) != 1)
+        return -EINVAL;
     if (type < kEinkDithering_count)
     {
-        EinkSetDitheringType(g_einkData.einkDrv, type);
+        EinkSetDitheringType(g_einkData.einkDrv, (enum EInkDitheringType)type);
     }
     return count;
 }
@@ -311,9 +316,10 @@ static ssize_t dither_parameter_store(struct device *dev,
 				    struct device_attribute *attr,
 				    const char *buf, size_t count)
 {
-    int value = 0;
+    unsigned int value = 0;
 
-    sscanf(buf, "%u", &value);
+    if (sscanf(buf, "%u", &value) != 1)
+        return -EINVAL;
     if (value <= 255)
     {
         EinkSetDitheringParameter(g_einkData.einkDrv, value);
@@ -338,7 +344,8 @@ static ssize_t dither_colors_store(struct device *dev,
 {
     unsigned int nColors = 0;
 
-    sscanf(buf, "%u", &nColors);
+    if (sscanf(buf, "%u", &nColors) != 1)
+        return -EINVAL;
     if (nColors == 0)
     {
         EinkSetDitheringType(g_einkData.einkDrv, kEinkDitheringTypeNotSpecified);
@@ -366,11 +373,12 @@ static ssize_t gamma_store(struct device *dev,
 				    const char *buf, size_t count)
 {
     int gamma = 0;
-    sscanf(buf, "%d", &gamma);
-    EinkSetGammaCorrection(g_einkData.einkDrv, (enum EInkGammaCorrectionLevel )gamma);
+    if (sscanf(buf, "%d", &gamma) != 1)
+        return -EINVAL;
+    EinkSetGammaCorrection(g_einkData.einkDrv, (enum EInkGammaCorrectionLevel)gamma);
     return count;
 }
-
+    
 static ssize_t contrast_show(struct device *dev,
 				 struct device_attribute *attr,
 				 char *buf)
@@ -385,13 +393,16 @@ static ssize_t contrast_store(struct device *dev,
 				    struct device_attribute *attr,
 				    const char *buf, size_t count)
 {
-    unsigned char contrast = 0;
+    unsigned int contrast = 0;
 
-    sscanf(buf, "%u", &contrast);
-    EinkSetContrast(g_einkData.einkDrv, contrast);
+    if (sscanf(buf, "%u", &contrast) != 1)
+        return -EINVAL;
+    if (contrast > 255)
+        return -EINVAL;
+    EinkSetContrast(g_einkData.einkDrv, (unsigned char)contrast);
     return count;
 }
-
+    
 static ssize_t brightness_show(struct device *dev,
 				 struct device_attribute *attr,
 				 char *buf)
@@ -406,13 +417,16 @@ static ssize_t brightness_store(struct device *dev,
 				    struct device_attribute *attr,
 				    const char *buf, size_t count)
 {
-    unsigned char brightness = 0;
+    unsigned int brightness = 0;
 
-    sscanf(buf, "%u", &brightness);
-    EinkSetBrightness(g_einkData.einkDrv, brightness);
+    if (sscanf(buf, "%u", &brightness) != 1)
+        return -EINVAL;
+    if (brightness > 255)
+        return -EINVAL;
+    EinkSetBrightness(g_einkData.einkDrv, (unsigned char)brightness);
     return count;
 }
-
+    
 static ssize_t fpsLimit_show(struct device *dev,
 				 struct device_attribute *attr,
 				 char *buf)
@@ -425,7 +439,8 @@ static ssize_t fpsLimit_store(struct device *dev,
 				    const char *buf, size_t count)
 {
     unsigned int newFpsLimit = 0;
-    sscanf(buf, "%u", &newFpsLimit);
+    if (sscanf(buf, "%u", &newFpsLimit) != 1)
+        return -EINVAL;
     EinkSetFpsLimit(newFpsLimit);
     return count;
 }
@@ -435,12 +450,12 @@ static ssize_t clear_store(struct device *dev,
 				    const char *buf, size_t count)
 {
     int fill = -1;
-    sscanf(buf, "%d", &fill);
+    if (sscanf(buf, "%d", &fill) != 1)
+        return -EINVAL;
 
     if (fill == 1 || fill == 0)
     {
         EinkClearScreen(g_einkData.einkDrv, fill, 1);
-        EinkRefreshScreen(g_einkData.einkDrv);
     }
 
     return count;
@@ -458,7 +473,8 @@ static ssize_t power_store(struct device *dev,
 				    const char *buf, size_t count)
 {
     int power = -1;
-    sscanf(buf, "%d", &power);
+    if (sscanf(buf, "%d", &power) != 1)
+        return -EINVAL;
     if (power == 1 || power == 0)
     {
         EinkPowerOff(g_einkData.einkDrv, power);

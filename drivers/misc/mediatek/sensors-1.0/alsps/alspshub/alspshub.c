@@ -38,6 +38,9 @@ struct alspshub_ipi_data {
 	bool als_android_enable;
 	bool ps_android_enable;
 	struct wakeup_source *ps_wake_lock;
+	struct delayed_work ps_work;
+	int ps_pending_value;
+	bool is_first_event;
 };
 
 static struct alspshub_ipi_data *obj_ipi_data;
@@ -311,22 +314,66 @@ static void alspshub_init_done_work(struct work_struct *work)
 		pr_err("sensor_cfg_to_hub als fail\n");
 #endif
 }
+
+static void ps_work_func(struct work_struct *work)
+{
+	struct alspshub_ipi_data *obj = container_of(work,
+						     struct alspshub_ipi_data, ps_work.work);
+
+	__pm_wakeup_event(obj->ps_wake_lock, msecs_to_jiffies(100));
+
+	ps_data_report_t(obj->ps_pending_value,
+			 SENSOR_STATUS_ACCURACY_HIGH,
+			 ktime_to_ns(ktime_get()));
+
+	obj->is_first_event = false;
+
+	pr_debug("Time-out: Startup confirmed 1. Normal mode.\n");
+}
+
 static int ps_recv_data(struct data_unit_t *event, void *reserved)
 {
 	int err = 0;
 	struct alspshub_ipi_data *obj = obj_ipi_data;
+	int value = 0;
 
 	if (!obj)
 		return 0;
 
-	if (event->flush_action == FLUSH_ACTION)
+	value = event->proximity_t.oneshot;
+
+	if (event->flush_action == FLUSH_ACTION) {
 		err = ps_flush_report();
-	else if (event->flush_action == DATA_ACTION &&
-			READ_ONCE(obj->ps_android_enable) == true) {
-		__pm_wakeup_event(obj->ps_wake_lock, msecs_to_jiffies(100));
-		err = ps_data_report_t(event->proximity_t.oneshot,
-			SENSOR_STATUS_ACCURACY_HIGH,
-			(int64_t)event->time_stamp);
+	} else if (event->flush_action == DATA_ACTION &&
+		   READ_ONCE(obj->ps_android_enable) == true) {
+
+		if (value == 0) {
+			cancel_delayed_work(&obj->ps_work);
+
+			obj->is_first_event = false;
+
+			__pm_wakeup_event(obj->ps_wake_lock, msecs_to_jiffies(100));
+			err = ps_data_report_t(0,
+					       SENSOR_STATUS_ACCURACY_HIGH,
+					       (int64_t)event->time_stamp);
+		}
+		else {
+			if (obj->is_first_event == true) {
+				obj->ps_pending_value = 1;
+
+				/* Reset and start the timer for 200ms */
+				cancel_delayed_work(&obj->ps_work);
+				schedule_delayed_work(&obj->ps_work, msecs_to_jiffies(200));
+
+				return 0;
+			} else {
+				__pm_wakeup_event(obj->ps_wake_lock, msecs_to_jiffies(100));
+				err = ps_data_report_t(1,
+						       SENSOR_STATUS_ACCURACY_HIGH,
+						       (int64_t)event->time_stamp);
+			}
+		}
+
 	} else if (event->flush_action == CALI_ACTION) {
 		spin_lock(&calibration_lock);
 		atomic_set(&obj->ps_thd_val_high, event->data[0]);
@@ -336,6 +383,7 @@ static int ps_recv_data(struct data_unit_t *event, void *reserved)
 	}
 	return err;
 }
+
 static int als_recv_data(struct data_unit_t *event, void *reserved)
 {
 	int err = 0;
@@ -742,10 +790,13 @@ static int ps_enable_nodata(int en)
 	struct alspshub_ipi_data *obj = obj_ipi_data;
 
 	pr_debug("obj_ipi_data als enable value = %d\n", en);
-	if (en == true)
+	if (en == true) {
 		WRITE_ONCE(obj->ps_android_enable, true);
-	else
+		obj->is_first_event = true;
+	} else {
 		WRITE_ONCE(obj->ps_android_enable, false);
+		cancel_delayed_work_sync(&obj->ps_work);
+	}
 
 	res = sensor_enable_to_hub(ID_PROXIMITY, en);
 	if (res < 0) {
@@ -880,6 +931,7 @@ static int alspshub_probe(struct platform_device *pdev)
 	obj_ipi_data = obj;
 
 	INIT_WORK(&obj->init_done_work, alspshub_init_done_work);
+	INIT_DELAYED_WORK(&obj->ps_work, ps_work_func);
 
 	platform_set_drvdata(pdev, obj);
 
