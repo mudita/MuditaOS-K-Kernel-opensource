@@ -457,6 +457,10 @@ static ssize_t clear_store(struct device *dev,
     {
         EinkClearScreen(g_einkData.einkDrv, fill, 1);
     }
+    else if (fill == 2) /* single-transition deep refresh of the current frame */
+    {
+        EinkRefreshScreen(g_einkData.einkDrv);
+    }
 
     return count;
 }

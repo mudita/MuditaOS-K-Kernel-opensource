@@ -227,6 +227,32 @@ irqreturn_t irqkey_irq_handler1(int irq, void *data)
 int irq_key_state = 0;
 EXPORT_SYMBOL(irq_key_state);
 
+/* HW key switch (Offline+) notifier.
+ *
+ * The switch physically cuts the headset MIC line, so a headset plugged in
+ * while it is locked is detected as 3-pole and stays that way after the switch
+ * is released. accdet has to re-run detection at that point, but it is a
+ * module and cannot be called directly from here (this file is built-in), so
+ * it registers a callback instead.
+ *
+ * Called from timer context: the callback must not sleep.
+ */
+static void (*hwks_notify_cb)(int locked);
+
+void irq_key_register_hwks_notifier(void (*cb)(int locked))
+{
+	WRITE_ONCE(hwks_notify_cb, cb);
+}
+EXPORT_SYMBOL(irq_key_register_hwks_notifier);
+
+static void irq_key_notify_hwks(int locked)
+{
+	void (*cb)(int locked) = READ_ONCE(hwks_notify_cb);
+
+	if (cb)
+		cb(locked);
+}
+
 extern unsigned int hwswitch_camera_recognized;
 extern unsigned int hwswitch_camera_is_permitted;
 
@@ -274,6 +300,7 @@ static void buttons_timer_function1(struct timer_list *t)
 		input_sync(irqkey_input);
 
 		irq_key_state = 0;
+		irq_key_notify_hwks(irq_key_state);
 	}
 	else
 	{
@@ -297,6 +324,7 @@ static void buttons_timer_function1(struct timer_list *t)
 		input_sync(irqkey_input);
 
 		irq_key_state = 1;
+		irq_key_notify_hwks(irq_key_state);
 	}
 	
 }

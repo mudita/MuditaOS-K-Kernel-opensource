@@ -74,6 +74,24 @@ extern void mic_sel_setlow(void);
 extern void mic_sel_sethigh(void);
 extern int mic_sel_get_gpio(void);
 
+/* HW key switch (Offline+) state, owned by drivers/misc/mediatek/irq_key.
+ * 1 = switch locked (Offline+ on), 0 = released.
+ */
+extern int irq_key_state;
+extern void irq_key_register_hwks_notifier(void (*cb)(int locked));
+
+/* Offline+ headset re-detection timings */
+/* let the MIC line settle after the switch is released */
+#define OFFLINEPLUS_SETTLE_MS		200
+/* window in which check_cable_type() must not touch the MIC/GND switch */
+#define OFFLINEPLUS_GUARD_MS		1500
+/* Single bounded retry if the first pass still reads 3-pole. Must outlast the
+ * guard: it delimits the first detection chain, so the retry cannot race it,
+ * and by then the guard has expired on its own - which is what lets the retry
+ * try the opposite polarity for an OMTP headset.
+ */
+#define OFFLINEPLUS_RETRY_MS		1600
+
 struct iio_channel *micsel_auxadc;
 
 struct mt63xx_accdet_data {
@@ -125,6 +143,15 @@ struct mt63xx_accdet_data {
 	/* when eint issued, queue work: eint_work */
 	struct work_struct eint_work;
 	struct workqueue_struct *eint_workqueue;
+	/* when the HW key switch (Offline+) is released, queue work:
+	 * offlineplus_work, which re-runs jack detection
+	 */
+	struct delayed_work offlineplus_work;
+	struct workqueue_struct *offlineplus_workqueue;
+	/* true once the single bounded re-detection retry has been armed */
+	bool offlineplus_retried;
+	/* jiffies until which the MIC/GND switch must be left alone */
+	unsigned long offlineplus_guard;
 	u32 water_r;
 	u32 moisture_ext_r;
 	u32 moisture_int_r;
@@ -568,7 +595,6 @@ static ssize_t micbase0_reg_show(struct device_driver *ddri, char *buf)
 
 	return strlen(buf);
 }
-extern int irq_key_state;
 static ssize_t irqkey_state_show(struct device_driver *ddri, char *buf)
 
 {
@@ -603,6 +629,7 @@ static ssize_t irqkey_state_store(struct device_driver *ddri,const char *buf, si
 
 extern int camera_gpio_state;
 extern int camera_gpio_ctl(int on_off);
+extern unsigned int offline_plus_camera_allowed;
 
 static ssize_t cameragpio_state_show(struct device_driver *ddri, char *buf)
 
@@ -646,6 +673,39 @@ static ssize_t cameragpio_state_store(struct device_driver *ddri,const char *buf
 	return count;
 }
 
+/*
+ * Offline+ "camera allowed" override flag. Written by KompaktAuxService (system_server, gated by
+ * WRITE_SECURE_SETTINGS) to keep the camera usable during Offline+ when the user has allowed it.
+ * The imgsensor power-up routine reads offline_plus_camera_allowed to permit the sensor even while
+ * the HW key switch is locked. Default 0 = fail-closed. This node is system-owned + SELinux
+ * restricted (NOT world-writable like cameragpio_state) so only the privileged writer can flip it.
+ */
+static ssize_t offlinepluscamera_state_show(struct device_driver *ddri, char *buf)
+{
+	if (buf == NULL) {
+		printk("%s() *buf is NULL\n", __func__);
+		return -EINVAL;
+	}
+	snprintf(buf, 3, "%d\n", offline_plus_camera_allowed ? 1 : 0);
+	return strlen(buf);
+}
+static ssize_t offlinepluscamera_state_store(struct device_driver *ddri, const char *buf, size_t count)
+{
+	int ret = 0;
+	int mode = 0;
+
+	if (strlen(buf) < 1) {
+		pr_notice("%s() Invalid input!!\n", __func__);
+		return -EINVAL;
+	}
+	ret = kstrtoint(buf, 10, &mode);
+	if (ret)
+		return -EINVAL;
+	offline_plus_camera_allowed = (mode == 1) ? 1 : 0;
+	printk("%s() offline_plus_camera_allowed=%d\n", __func__, offline_plus_camera_allowed);
+	return count;
+}
+
 static DRIVER_ATTR_WO(start_debug);
 static DRIVER_ATTR_WO(set_reg);
 static DRIVER_ATTR_RW(dump_reg);
@@ -654,6 +714,7 @@ static DRIVER_ATTR_RO(state);
 static DRIVER_ATTR_RW(micbase0_reg);
 static DRIVER_ATTR_RW(irqkey_state);
 static DRIVER_ATTR_RW(cameragpio_state);
+static DRIVER_ATTR_RW(offlinepluscamera_state);
 
 
 static struct driver_attribute *accdet_attr_list[] = {
@@ -665,6 +726,7 @@ static struct driver_attribute *accdet_attr_list[] = {
 	&driver_attr_micbase0_reg,
 	&driver_attr_irqkey_state,
 	&driver_attr_cameragpio_state,
+	&driver_attr_offlinepluscamera_state,
 };
 
 static int accdet_create_attr(struct device_driver *driver)
@@ -1002,8 +1064,19 @@ static void send_status_event(u32 cable_type, u32 status)
 
 static void multi_key_detection(u32 cur_AB)
 {
-	if (cur_AB == ACCDET_STATE_AB_00)
+	if (cur_AB == ACCDET_STATE_AB_00) {
+		if (irq_key_state == 1) {
+			/* Offline+ cuts the MIC line, so AB=00 is an artifact of
+			 * the cut, not a button press. Reporting it here sends a
+			 * spurious play/pause every time the switch is locked with
+			 * a headset inserted.
+			 */
+			pr_notice("accdet %s Offline+ active, skip key\n",
+					__func__);
+			return;
+		}
 		accdet->cur_key = key_check(accdet->cali_voltage);
+	}
 
 	/* delay to fix side effect key when plug-out, when plug-out,seldom
 	 * issued AB=0 and Eint, delay to wait eint been flaged in register.
@@ -1308,6 +1381,109 @@ static void eint_work_callback(struct work_struct *work)
 
 }
 
+/* Re-run jack detection after the HW key switch (Offline+) is released.
+ *
+ * A headset plugged in while Offline+ is on is detected as 3-pole, because the
+ * switch physically cuts the MIC line. Releasing the switch restores the line
+ * but produces no EINT (the plug never left the jack), so without this the jack
+ * stays latched as 3-pole - no headset mic, no headset buttons - until it is
+ * physically re-plugged.
+ *
+ * This reproduces what a plug-in does, without the plug: reset the FSM to
+ * PLUG_OUT and re-queue eint_work, which re-inits accdet and re-enables the
+ * comparator. cable_type is deliberately kept, so the resulting report comes
+ * out as a differential HEADSET_NO_MIC -> HEADSET_MIC upgrade that
+ * WiredAccessoryManager turns into disconnect(headphone) + connect(headset).
+ */
+static void accdet_offlineplus_work_callback(struct work_struct *work)
+{
+	int ret = 0;
+
+	/* Only the misdetected case needs healing: a jack that is still inserted
+	 * and still classified as 3-pole. This also serves as the exit condition
+	 * for the retry below - a successful re-detection leaves HEADSET_MIC.
+	 */
+	if (accdet->cur_eint_state != EINT_PLUG_IN ||
+			accdet->cable_type != HEADSET_NO_MIC) {
+		pr_info("accdet %s nothing to re-detect (eint %d, cable %d)\n",
+				__func__, accdet->cur_eint_state,
+				accdet->cable_type);
+		accdet->offlineplus_retried = false;
+		return;
+	}
+
+	pr_info("accdet %s re-run detection after Offline+\n", __func__);
+
+	mutex_lock(&accdet->res_lock);
+	/* A previous 3-pole misdetection may have left the MIC/GND switch
+	 * flipped, which keeps the mic unreadable no matter how often detection
+	 * is re-run. Restore the resting position first.
+	 */
+	mic_sel_sethigh();
+	msleep(20);
+	/* Re-enter the fresh-detection branch of check_cable_type(). The first
+	 * pass runs under the guard, so a not-yet-settled AB reading cannot flip
+	 * the switch; since OFFLINEPLUS_RETRY_MS outlasts the guard, that window
+	 * also delimits this pass and the retry cannot race it. The retry itself
+	 * runs unguarded on a settled line and is allowed to try the opposite
+	 * polarity - the only way an OMTP headset can still be recognised.
+	 */
+	accdet->accdet_status = PLUG_OUT;
+	accdet->offlineplus_guard = accdet->offlineplus_retried ? 0 :
+			jiffies + msecs_to_jiffies(OFFLINEPLUS_GUARD_MS);
+	mutex_unlock(&accdet->res_lock);
+
+	/* eint_work_callback() ends with enable_irq(), so the IRQ has to be
+	 * disabled here to keep the enable/disable count balanced. Use the
+	 * synchronous variant: unlike the ISR, this runs in process context.
+	 */
+	if (HAS_CAP(accdet->data->caps, ACCDET_AP_GPIO_EINT))
+		disable_irq(accdet->gpioirq);
+
+	/* re-arm micbias disabling, otherwise the comparator stays on forever */
+	mod_timer(&micbias_timer, jiffies + MICBIAS_DISABLE_TIMER);
+
+	ret = queue_work(accdet->eint_workqueue, &accdet->eint_work);
+	if (!ret) {
+		pr_notice("Error: %s queue eint_work failed\n", __func__);
+		if (HAS_CAP(accdet->data->caps, ACCDET_AP_GPIO_EINT))
+			enable_irq(accdet->gpioirq);
+		accdet->offlineplus_retried = false;
+		return;
+	}
+
+	/* One bounded retry: the settle delay is an estimate, and a pass that
+	 * still reads 3-pole has been observed on this board.
+	 */
+	if (!accdet->offlineplus_retried) {
+		accdet->offlineplus_retried = true;
+		queue_delayed_work(accdet->offlineplus_workqueue,
+				&accdet->offlineplus_work,
+				msecs_to_jiffies(OFFLINEPLUS_RETRY_MS));
+	} else {
+		accdet->offlineplus_retried = false;
+	}
+}
+
+/* Called from irq_key timer context - must not sleep. */
+static void accdet_hwks_notify(int locked)
+{
+	if (!accdet || !accdet->offlineplus_workqueue)
+		return;
+
+	if (locked) {
+		/* Offline+ turned on: nothing to do here, the MIC line is cut.
+		 * Just make the next release eligible for its retry again.
+		 */
+		accdet->offlineplus_retried = false;
+		return;
+	}
+
+	queue_delayed_work(accdet->offlineplus_workqueue,
+			&accdet->offlineplus_work,
+			msecs_to_jiffies(OFFLINEPLUS_SETTLE_MS));
+}
+
 void accdet_set_debounce(int state, unsigned int debounce)
 {
 	switch (state) {
@@ -1346,6 +1522,25 @@ void accdet_set_debounce(int state, unsigned int debounce)
 	}
 }
 
+/* The MIC/GND switch (cust-mic-sel) must not be flipped while the reading that
+ * would trigger the flip cannot be trusted:
+ *  - Offline+ physically cuts the MIC line, so AB=00 does not mean 3-pole;
+ *  - right after Offline+ is released the line may not have settled yet.
+ * Flipping it in those windows leaves the jack mis-wired until it is physically
+ * re-plugged, because the resting position is only restored on a real plug-out.
+ */
+static bool accdet_hold_mic_sel(void)
+{
+	if (irq_key_state == 1)
+		return true;
+
+	if (accdet->offlineplus_guard &&
+			time_before(jiffies, accdet->offlineplus_guard))
+		return true;
+
+	return false;
+}
+
 static inline void check_cable_type(void)
 {
 	u32 cur_AB = 0;
@@ -1358,17 +1553,22 @@ static inline void check_cable_type(void)
 	pr_notice("accdet %s status: %d\n", __func__, accdet->accdet_status);
 	switch (accdet->accdet_status) {
 	case PLUG_OUT:
-		if (cur_AB == ACCDET_STATE_AB_00) {			
+		if (cur_AB == ACCDET_STATE_AB_00) {
 			mutex_lock(&accdet->res_lock);
-			mic_gpio = mic_sel_get_gpio();
-			if(mic_gpio > 0)
-			{	mic_sel_setlow();
-				msleep(20);
-			}
-			else
-			{
-				mic_sel_sethigh();
-				msleep(20);
+			if (accdet_hold_mic_sel()) {
+				pr_notice("accdet %s keep mic_sel (Offline+)\n",
+						__func__);
+			} else {
+				mic_gpio = mic_sel_get_gpio();
+				if(mic_gpio > 0)
+				{	mic_sel_setlow();
+					msleep(20);
+				}
+				else
+				{
+					mic_sel_sethigh();
+					msleep(20);
+				}
 			}
 			if (accdet->eint_sync_flag) {
 				accdet->cable_type = HEADSET_NO_MIC;
@@ -2398,6 +2598,16 @@ static int accdet_probe(struct platform_device *pdev)
 		goto err_create_workqueue;
 	}
 
+	accdet->offlineplus_workqueue =
+		create_singlethread_workqueue("accdet_oplus");
+	INIT_DELAYED_WORK(&accdet->offlineplus_work,
+			accdet_offlineplus_work_callback);
+	if (!accdet->offlineplus_workqueue) {
+		dev_dbg(&pdev->dev, "Error: Create oplus workqueue failed\n");
+		ret = -1;
+		goto err_create_eint_workqueue;
+	}
+
 	printk("%s qov soft00 %d \n",__func__,__LINE__);
 	
 	if (HAS_CAP(accdet->data->caps, ACCDET_AP_GPIO_EINT)) {
@@ -2410,14 +2620,26 @@ static int accdet_probe(struct platform_device *pdev)
 	ret = accdet_create_attr(&accdet_driver.driver);
 	if (ret) {
 		pr_notice("%s create_attr fail, ret = %d\n", __func__, ret);
-		goto err_create_workqueue;
+		goto err_create_oplus_workqueue;
 	}
 	atomic_set(&accdet_first, 1);
 	mod_timer(&accdet_init_timer, (jiffies + ACCDET_INIT_WAIT_TIMER));
 
+	/* Re-detect the jack when the HW key switch (Offline+) is released.
+	 * Registered last, so the callback can never run against a half-set-up
+	 * driver (it touches gpioirq and the eint workqueue).
+	 */
+	irq_key_register_hwks_notifier(accdet_hwks_notify);
+
 	pr_info("%s done!\n", __func__);
 	return 0;
 
+err_create_oplus_workqueue:
+	/* the notifier is only registered after this point, nothing to unhook */
+	destroy_workqueue(accdet->offlineplus_workqueue);
+	goto err_create_workqueue;
+err_create_eint_workqueue:
+	destroy_workqueue(accdet->eint_workqueue);
 err_create_workqueue:
 	destroy_workqueue(accdet->dis_micbias_workqueue);
 err:
@@ -2432,6 +2654,9 @@ err_chrdevregion:
 
 static int accdet_remove(struct platform_device *pdev)
 {
+	irq_key_register_hwks_notifier(NULL);
+	cancel_delayed_work_sync(&accdet->offlineplus_work);
+	destroy_workqueue(accdet->offlineplus_workqueue);
 	destroy_workqueue(accdet->eint_workqueue);
 	destroy_workqueue(accdet->dis_micbias_workqueue);
 	destroy_workqueue(accdet->accdet_workqueue);

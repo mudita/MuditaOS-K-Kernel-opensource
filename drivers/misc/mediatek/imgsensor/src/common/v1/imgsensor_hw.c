@@ -85,6 +85,15 @@ enum IMGSENSOR_RETURN imgsensor_hw_init(struct IMGSENSOR_HW *phw)
 
 unsigned int hwswitch_camera_is_permitted = 1;
 EXPORT_SYMBOL(hwswitch_camera_is_permitted);
+/*
+ * Offline+ "camera allowed" override. Set from userspace (KompaktAuxService, gated by
+ * WRITE_SECURE_SETTINGS) through the accdet offline_plus_camera_allowed sysfs node. When 1, the
+ * user has opted to keep the camera available during Offline+ (HW key switch locked), so the
+ * power-up routine below must permit the sensor even though irq_key_state == 1. Defaults to 0
+ * (fail-closed): if the userspace writer never runs, the camera stays hardware-blocked in Offline+.
+ */
+unsigned int offline_plus_camera_allowed;
+EXPORT_SYMBOL(offline_plus_camera_allowed);
 extern int irq_key_state;
 extern unsigned int hwswitch_camera_recognized;
 extern void hwswitch_control_vcama_by_gpio168(bool onoff);
@@ -125,7 +134,12 @@ static enum IMGSENSOR_RETURN imgsensor_hw_power_sequence(
 	printk("%s: [irq_key_state=%d, hwswitch_camera_recognized=%d] hwswitch_camera_is_permitted=%d\n",
 		__func__, irq_key_state, hwswitch_camera_recognized, hwswitch_camera_is_permitted);
 
-	if (irq_key_state == 1 && hwswitch_camera_recognized == 1) {
+	if (offline_plus_camera_allowed) {
+		/* Offline+ with the camera explicitly allowed by the user: permit sensor power-up even
+		 * though the HW key switch is locked. Must set permitted=1 affirmatively here because the
+		 * switch/boot path already forced it to 0 before this routine runs. */
+		hwswitch_camera_is_permitted = 1;
+	} else if (irq_key_state == 1 && hwswitch_camera_recognized == 1) {
 		/* lockkey state is lock and camera has been recognized, forbid camera function.*/
 		/* The reason is that camera need to be recognized in booting up, otherwize,camera
 		    application will be hided by android framework*/
